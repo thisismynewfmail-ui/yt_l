@@ -3,7 +3,7 @@
 import { api } from '../api.js';
 import { pickFolder } from '../dialogs/folders.js';
 import { el, fit, flash, parts, setAttr, setClass, setText, show } from '../dom.js';
-import { plural } from '../format.js';
+import { clock, plural } from '../format.js';
 import { icon } from '../icons.js';
 import { say } from '../messages.js';
 import { sound } from '../sound.js';
@@ -30,6 +30,14 @@ const PAGE = `
     <span class="field-error" data-part="cookies_fileError" role="alert"></span>
     <div class="row"><button class="key" type="button" data-part="applyCookies" data-hint="Check the file and pass it to yt-dlp as --cookies from now on">Apply</button>
       <button class="btn" type="button" data-part="clearCookies" data-hint="Stop using cookies">Clear</button></div>
+  </fieldset>
+
+  <fieldset class="group"><legend>Timeout wait</legend>
+    <p class="hint">When a site says "too many requests" or stops answering, the download pauses for this long and then goes on with the same video. If the site still refuses, it pauses again, as often as it takes. No video is skipped.</p>
+    <label class="label" for="timeout-wait">Seconds to wait</label>
+    <div class="row"><input class="field short" id="timeout-wait" type="number" inputmode="numeric" min="1" max="86400" step="1" data-part="timeout_wait">
+      <button class="key" type="button" data-part="applyWait" data-hint="Use this waiting time from now on, also for a pause that has already begun">Apply</button><span class="hint" data-part="waitText"></span></div>
+    <span class="field-error" data-part="timeout_waitError" role="alert"></span>
   </fieldset>
 
   <fieldset class="group"><legend>Files</legend>
@@ -68,7 +76,7 @@ const PAGE = `
   <p class="hint version" data-part="version"></p>
 </section>`;
 
-const TEXTS = ['default_args', 'output_dir', 'filename_template'];
+const TEXTS = ['default_args', 'timeout_wait', 'output_dir', 'filename_template'];
 const MINUTES = { restart_delay: 60 };   // stored in seconds, shown in minutes
 
 export class SettingsPage {
@@ -97,6 +105,11 @@ export class SettingsPage {
     p.factory.addEventListener('click', () => { p.default_args.value = store.state.defaults.default_args; fit(p.default_args); this.mark(); });
     p.default_args.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); p.applyArgs.click(); } });
     p.default_args.addEventListener('input', () => { fit(p.default_args); this.mark(); });
+    p.applyWait.addEventListener('click', async () => {
+      if (await this.save({ timeout_wait: p.timeout_wait.value }, '', p.applyWait)) say(`After a timeout, downloads now pause for ${plural(Number(store.state.config.timeout_wait), 'second')}`, 'success');
+    });
+    p.timeout_wait.addEventListener('input', () => this.mark());
+    p.timeout_wait.addEventListener('keydown', (e) => { if (e.key === 'Enter') p.applyWait.click(); });
     p.applyFiles.addEventListener('click', () => this.save({ output_dir: p.output_dir.value, filename_template: p.filename_template.value }, 'File settings applied', p.applyFiles));
     p.output_dir.addEventListener('input', () => this.mark());
     p.filename_template.addEventListener('input', () => this.mark());
@@ -185,6 +198,9 @@ export class SettingsPage {
     const own = config.default_args.trim() !== defaults.default_args.trim();
     setText(p.argsChip, changed('default_args') ? 'Not applied yet' : own ? 'Changed' : 'Original');
     setAttr(p.argsChip, 'class', `chip ${changed('default_args') ? 'dirty' : own ? 'custom' : ''}`);
+    p.applyWait.disabled = !changed('timeout_wait');
+    const wait = Number(p.timeout_wait.value);
+    setText(p.waitText, wait >= 60 ? `= ${clock(wait)} ${wait >= 3600 ? 'hours' : 'minutes'}` : '');
     p.applyFiles.disabled = !changed('output_dir') && !changed('filename_template');
     p.applyCookies.disabled = !p.cookies_file.value.trim() || (!changed('cookies_file') && cookies.state === 'loaded');
     p.clearCookies.disabled = cookies.state === 'off';

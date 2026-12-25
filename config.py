@@ -10,7 +10,7 @@ from core.ytdlp_args import ArgumentError, check_args, has_option, normalize_arg
 from models import db
 
 APP_NAME = 'Media Downloader'
-APP_VERSION = '3.0.3'
+APP_VERSION = '3.1.0'
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 DEFAULT_ARGS = (
@@ -27,6 +27,9 @@ DEFAULTS = {
     'filename_template': '%(title)s.%(ext)s',
     'archive_enabled': 'true',
     'max_concurrent': '1',
+    # When a site refuses to answer ("too many requests", a timeout), wait this many
+    # seconds and go on with the same video, as often as it takes.
+    'timeout_wait': '300',
     # Once every list is finished, go over them all again after this many seconds.
     'auto_recheck': 'true',
     'restart_delay': '300',
@@ -58,6 +61,7 @@ _BOOLEANS = ('archive_enabled', 'auto_recheck', 'queue_held', 'scheduled_restart
              'engine_auto_install', 'engine_update_on_start', 'proxy_with_cookies')
 _NUMBERS = {  # key: (label, minimum, maximum)
     'max_concurrent': ('Simultaneous lists', 1, 10),
+    'timeout_wait': ('Timeout wait', 1, 86400),
     'restart_delay': ('Re-check interval', 60, 604800),
     'scheduled_restart_hour': ('Hour', 0, 23),
     'scheduled_restart_minute': ('Minute', 0, 59),

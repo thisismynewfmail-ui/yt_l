@@ -26,6 +26,9 @@ const FILTERS = {
   skipped: ['Skipped', (d) => d.skip],
 };
 
+/** The list that waits because its site doesn't answer, if any. */
+export const timedOutList = () => store.lists.find((d) => modeOf(d) === 'cool' && d.timeouts);
+
 /** One word for what a list is doing; decides how its cell looks. */
 export function modeOf(d) {
   const live = store.liveOf(d.id);
@@ -81,7 +84,10 @@ export function describeNow(d, live = store.liveOf(d.id)) {
       return { tag: 'Failed', text: d.error || 'Something went wrong' };
     case 'cool': {
       const left = d.retry_at ? Math.max(0, new Date(d.retry_at).getTime() / 1000 - store.now()) : 0;
-      return { tag: 'Retry', text: d.error || 'Cooling down', num: clock(left), left };
+      if (!d.timeouts) return { tag: 'Retry', text: d.error || 'Cooling down', num: clock(left), left };
+      const next = d.continues_with ? `Continues with "${d.continues_with}"` : 'Continues where it was';
+      if (store.state.stats.held && !left) return { tag: 'On hold', text: `${next} when you release the queue`, num: '', left };
+      return { tag: 'Timeout', text: `${next}. ${(d.error || '').replace(/^\[[^\]]+\] \S+: /, '')}`, num: clock(left), dim: d.timeouts > 1 ? `${d.timeouts} in a row` : '', left };
     }
     default:
       return { tag: 'Skipped', text: 'Passed over until SKIP is switched off' };

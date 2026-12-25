@@ -9,6 +9,10 @@ A list may have "error" (it can't be read), "download_error" (it can't be read w
 with this code after the first video), "kind": "video" (it is a single video) or "raw" (printed as the listing, in
 place of what the videos would give). A video may have "error", "warning", "filtered" (left out by the settings),
 "live_status" or "pause" (seconds to really wait before it). Every call is recorded in "<file>.calls".
+
+Lists and videos may also have "refuse": what the site says instead, one entry for each time it is asked:
+"429" and "timeout" are errors, "warned" is a limit that only shows as a warning before an unspecific error,
+"piece" hits a video in the middle, "page" the second page of a list, and anything else is an error with that text.
 """
 
 import json
@@ -20,7 +24,8 @@ import time
 SCENARIO = os.environ['FAKE_YTDLP']
 VERSION = '2099.01.01'
 FLAGS = {'--ignore-config', '--flat-playlist', '--dump-single-json', '--no-progress', '--progress', '--newline',
-         '--no-quiet', '--force-overwrites', '--no-download-archive'}
+         '--no-quiet', '--force-overwrites', '--no-download-archive', '--abort-on-unavailable-fragments',
+         '--break-on-existing', '--live-from-start'}
 VALUES = {'--output', '--download-archive', '--cookies', '--proxy', '--color', '--encoding', '--progress-template',
           '--print', '--sleep-interval', '--max-sleep-interval', '-f', '--playlist-items', '-o', '--limit-rate',
           '--js-runtimes', '--max-downloads', '--merge-output-format'}
@@ -54,6 +59,25 @@ def parse(argv):
         say('yt-dlp: error: You must provide at least one URL.', sys.stderr)
         sys.exit(2)
     return options, urls[0]
+
+
+def refusal(name, item):
+    """What the site answers this time instead of ``item``, or None."""
+    if not item.get('refuse'):
+        return None
+    try:
+        with open(f'{SCENARIO}.refused', encoding='utf-8') as f:
+            counts = json.load(f)
+    except FileNotFoundError:
+        counts = {}
+    nth = counts[name] = counts.get(name, 0) + 1
+    with open(f'{SCENARIO}.refused', 'w', encoding='utf-8') as f:
+        json.dump(counts, f)
+    return item['refuse'][nth - 1] if nth <= len(item['refuse']) else None
+
+
+ANSWERS = {'429': 'Unable to download API page: HTTP Error 429: Too Many Requests (caused by <HTTPError 429>)',
+           'timeout': "Unable to download webpage: HTTPSConnectionPool(host='site', port=443): Read timed out."}
 
 
 def video_info(video, number, playlist):
@@ -101,8 +125,19 @@ def download(playlist, options):
         archived = open(archive, encoding='utf-8').read().split('\n') if archive and os.path.exists(archive) else []
         if f'site {info["id"]}' in archived:
             say(f'[download] {info["id"]}: {info["title"]} has already been recorded in the archive')
+            if '--break-on-existing' in options:
+                return 101
             continue
         say(f'[Site] Extracting URL: {info["webpage_url"]}')
+        refused = refusal(info['id'], video)
+        if refused == 'warned':
+            say(f'WARNING: [Site] {info["id"]}: Unable to download API page: HTTP Error 429: Too Many Requests')
+            refused = 'Failed to extract any player response; please report this issue on  https://site/issues'
+        if refused and refused != 'piece':
+            say(f'ERROR: [Site] {info["id"]}: {ANSWERS.get(refused, refused)}')
+            time.sleep(1)  # looking up the next video takes a moment, during which the app can react
+            code = 1
+            continue
         if video.get('warning'):
             say(f'WARNING: [Site] {info["id"]}: {video["warning"]}')
         if video.get('error'):
@@ -113,11 +148,21 @@ def download(playlist, options):
             say(f'[download] {info["title"]} does not pass filter (!is_live), skipping ..')
             continue
         say(f'[MDL:B]{json.dumps(info)}')
+        if refused == 'piece':
+            for n in range(1, 11):
+                say(f'[download] Got error: HTTP Error 429: Too Many Requests. Retrying fragment 5 ({n}/10)...')
+            if '--abort-on-unavailable-fragments' in options:
+                say('ERROR: \r[download] Got error: HTTP Error 429: Too Many Requests. Giving up after 10 retries')
+                time.sleep(1)
+                code = 1
+                continue
+            say('[download] fragment not found; Skipping fragment 5 ...')
         path = file_for(info, options.get('-o') or options['--output'])
         if os.path.exists(path) and '--force-overwrites' not in options:
             say(f'[download] {path} has already been downloaded')
             say(progress_line(info, {'status': 'finished', 'total_bytes': 1024}))
         else:
+            say(f'[download] Destination: {path}')
             if '--sleep-interval' in options:
                 say(f'[download] Sleeping {float(options["--sleep-interval"]):.2f} seconds ...')
             time.sleep(video.get('pause', 0))
@@ -157,8 +202,13 @@ def main():
         say(f'ERROR: [generic] Unsupported URL: {url}', sys.stderr)
         return 1
     if '--dump-single-json' in options:
-        if playlist.get('error'):
-            say(f'ERROR: [Site] {playlist["error"]}', sys.stderr)
+        refused = refusal(url, playlist)
+        if refused == 'page':
+            say(f'ERROR: {url[-6:]} page 1: {ANSWERS["429"]}', sys.stderr)
+            say(json.dumps(listing({**playlist, 'videos': playlist['videos'][:1]}, url)))
+            return 1
+        if refused or playlist.get('error'):
+            say(f'ERROR: [Site] {ANSWERS.get(refused, refused) or playlist["error"]}', sys.stderr)
             return 1
         say(json.dumps(listing(playlist, url)))
         return 0

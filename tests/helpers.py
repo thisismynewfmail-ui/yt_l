@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 import config
-from core import proxy_manager
+from core import download_worker, proxy_manager
 from core.download_manager import DownloadManager
 from core.engine_manager import Tool
 from models import db
@@ -38,6 +38,7 @@ class AppCase(unittest.TestCase):
         self.out = os.path.join(self.tmp, 'downloads')
         os.makedirs(self.out)
         for target, name, value in ((db, 'DB_PATH', os.path.join(self.tmp, 'test.db')),
+                                    (download_worker, 'DATA_DIR', self.tmp),
                                     (proxy_manager, 'GOOD_LIST_PATH', os.path.join(self.tmp, 'good.json'))):
             patch = mock.patch.object(target, name, value)
             patch.start()
@@ -117,6 +118,10 @@ class QueueCase(AppCase):
             calls = [c for c in calls if ('--dump-single-json' in c) == (kind == 'listing')]
         return calls
 
+    def asked(self):
+        """The videos the site was asked for so far, in that order."""
+        return [m.rsplit('=', 1)[1] for _, m in self.log if m.startswith('Extracting URL: ')]
+
     # ---- the queue ----
     def add(self, url=LIST, **fields):
         fields.setdefault('args', '')  # no pauses
@@ -146,6 +151,12 @@ class QueueCase(AppCase):
         self.manager.tick()
         self.assertNotIn(self.status(download_id), ('completed', 'failed'))
         return self.settle(download_id)
+
+    def end_wait(self, download_id):
+        """The waiting time of a list has passed."""
+        wait_for(lambda: self.manager.tick() or download_id not in self.manager._workers)  # the last run is over
+        self.assertEqual(self.status(download_id), 'rate_limited')
+        db.update_download(download_id, retry_at='2020-01-01T00:00:00Z')
 
     def describe(self, download_id):
         return next(d for d in self.manager.snapshot() if d['id'] == download_id)

@@ -9,8 +9,8 @@ import { sound } from '../sound.js';
 import { store } from '../store.js';
 
 const MODES = {
-  off: ['Off', 'Always download directly. When a site limits you, the list waits and tries again later.'],
-  auto: ['Auto', 'Download directly, and switch to a proxy for a while when a site limits or blocks you.'],
+  off: ['Off', 'Always download directly. When a site limits or blocks you, the list waits and then goes on (TIMEOUT WAIT on the SETTINGS page).'],
+  auto: ['Auto', 'Download directly, and switch to a proxy for a while when a site blocks you. "Too many requests" is waited out instead, unless you enter proxies of your own.'],
   always: ['Always', 'Send every download through a proxy.'],
 };
 

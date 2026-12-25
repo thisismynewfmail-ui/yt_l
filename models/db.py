@@ -119,6 +119,13 @@ _MIGRATION_COLUMNS = {
         # Fingerprints of what the last pass over the whole list ran with. NULL = there was
         # none, or it is to be checked by hand: everything missing gets another try.
         'tried_with': 'TEXT DEFAULT NULL',
+        # The same for a pass that has begun but isn't over yet, so that it can go on.
+        'pass_with': 'TEXT DEFAULT NULL',
+        'pass_saved': 'INTEGER NOT NULL DEFAULT 0',    # videos it has downloaded so far
+        'writing_to': 'TEXT DEFAULT NULL',             # the file yt-dlp is working on right now
+        # How often in a row the site refused to answer. While such a list waits, it
+        # keeps its turn and ``current_video`` says what it goes on with.
+        'timeouts': 'INTEGER NOT NULL DEFAULT 0',
     },
     'videos': {
         # gone, is_upcoming, is_live, ...: why the site's list says it can't be had (yet)
@@ -266,6 +273,20 @@ def get_downloads_by_status(status):
     rows = get_conn().execute(
         'SELECT * FROM downloads WHERE status = ? ORDER BY position ASC, id ASC', (status,)).fetchall()
     return [dict(r) for r in rows]
+
+
+def get_timed_out():
+    """Lists that wait because a site didn't answer, and go on where they were."""
+    return [d for d in get_downloads_by_status('rate_limited') if d['timeouts'] and not d['skip']]
+
+
+def move_retry(download_id, seconds):
+    """Move the end of a list's wait by ``seconds``."""
+    conn = get_conn()
+    conn.execute("UPDATE downloads SET retry_at = strftime('%Y-%m-%dT%H:%M:%SZ', retry_at, ?) WHERE id = ?",
+                 (f'{seconds:+d} seconds', download_id))
+    conn.commit()
+    _bump()
 
 
 def next_runnable():
