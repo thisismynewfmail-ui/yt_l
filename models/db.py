@@ -10,7 +10,7 @@ import itertools
 import os
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 # Allow overriding the database location (used for tests so the real app.db is
 # never touched). Falls back to the bundled data/app.db.
@@ -93,34 +93,45 @@ CREATE TABLE IF NOT EXISTS app_config (
 );
 """
 
-# Columns added after the initial release (name -> definition). Applied to
-# pre-existing databases with ALTER TABLE, so upgrades never drop data.
+# Columns added later (table -> name -> definition). Applied to pre-existing
+# databases with ALTER TABLE, so upgrades never drop data.
 _MIGRATION_COLUMNS = {
-    'archived_videos': 'INTEGER DEFAULT 0',
-    'recheck_count': 'INTEGER DEFAULT 0',
-    'last_checked_at': 'TIMESTAMP DEFAULT NULL',
-    # How many times we rotated to a fresh proxy trying to get this item past a
-    # block. Separate from retry_count so rotations don't burn the retry budget.
-    'proxy_rotations': 'INTEGER DEFAULT 0',
-    # --- v3 -----------------------------------------------------------------
-    'name': 'TEXT DEFAULT NULL',               # user's own label; NULL = site title
-    'kind': 'TEXT DEFAULT NULL',               # playlist | channel | video
-    'args': 'TEXT DEFAULT NULL',               # NULL = follow the default arguments
-    'skip': 'INTEGER NOT NULL DEFAULT 0',      # 1 = passed over until toggled back on
-    'position': 'INTEGER DEFAULT NULL',        # queue order
-    'subfolder': "TEXT NOT NULL DEFAULT 'auto'",   # auto | always | never
-    'archive': "TEXT NOT NULL DEFAULT 'default'",  # default | on | off
-    'recheck': 'INTEGER NOT NULL DEFAULT 1',   # include in automatic re-checks
-    'unavailable_videos': 'INTEGER DEFAULT 0',
-    'last_run_at': 'TIMESTAMP DEFAULT NULL',       # last finished pass over the list
-    'last_download_at': 'TIMESTAMP DEFAULT NULL',  # last time a new file was saved
-    'retry_at': 'TIMESTAMP DEFAULT NULL',          # when a cooling-down list re-queues
+    'downloads': {
+        'archived_videos': 'INTEGER DEFAULT 0',
+        'recheck_count': 'INTEGER DEFAULT 0',
+        'last_checked_at': 'TIMESTAMP DEFAULT NULL',
+        # How many times we rotated to a fresh proxy trying to get this item past a
+        # block. Separate from retry_count so rotations don't burn the retry budget.
+        'proxy_rotations': 'INTEGER DEFAULT 0',
+        # --- v3 -----------------------------------------------------------------
+        'name': 'TEXT DEFAULT NULL',               # user's own label; NULL = site title
+        'kind': 'TEXT DEFAULT NULL',               # playlist | channel | video
+        'args': 'TEXT DEFAULT NULL',               # NULL = follow the default arguments
+        'skip': 'INTEGER NOT NULL DEFAULT 0',      # 1 = passed over until toggled back on
+        'position': 'INTEGER DEFAULT NULL',        # queue order
+        'subfolder': "TEXT NOT NULL DEFAULT 'auto'",   # auto | always | never
+        'archive': "TEXT NOT NULL DEFAULT 'default'",  # default | on | off
+        'recheck': 'INTEGER NOT NULL DEFAULT 1',   # include in automatic re-checks
+        'unavailable_videos': 'INTEGER DEFAULT 0',
+        'last_run_at': 'TIMESTAMP DEFAULT NULL',       # last finished pass over the list
+        'last_download_at': 'TIMESTAMP DEFAULT NULL',  # last time a new file was saved
+        'retry_at': 'TIMESTAMP DEFAULT NULL',          # when a cooling-down list re-queues
+        # Fingerprints of what the last pass over the whole list ran with. NULL = there was
+        # none, or it is to be checked by hand: everything missing gets another try.
+        'tried_with': 'TEXT DEFAULT NULL',
+    },
+    'videos': {
+        # gone, is_upcoming, is_live, ...: why the site's list says it can't be had (yet)
+        'listed_as': 'TEXT DEFAULT NULL',
+        'retry_count': 'INTEGER NOT NULL DEFAULT 0',   # tries that failed
+        'retry_at': 'TIMESTAMP DEFAULT NULL',          # automatic checks don't ask for it before
+    },
 }
 
 
-def now_iso():
-    """Current UTC time as ISO-8601 with an explicit Z."""
-    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+def now_iso(plus=0):
+    """The current UTC time, ``plus`` seconds from now, as ISO-8601 with an explicit Z."""
+    return (datetime.now(timezone.utc) + timedelta(seconds=plus)).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
 def _bump():
@@ -149,10 +160,13 @@ def get_conn():
 
 
 def _migrate(conn):
-    existing = {row['name'] for row in conn.execute('PRAGMA table_info(downloads)')}
-    for col, ddl in _MIGRATION_COLUMNS.items():
-        if col not in existing:
-            conn.execute(f'ALTER TABLE downloads ADD COLUMN {col} {ddl}')
+    had = {}
+    for table, columns in _MIGRATION_COLUMNS.items():
+        had[table] = {row['name'] for row in conn.execute(f'PRAGMA table_info({table})')}
+        for col, ddl in columns.items():
+            if col not in had[table]:
+                conn.execute(f'ALTER TABLE {table} ADD COLUMN {col} {ddl}')
+    existing = had['downloads']
     if 'position' not in existing:
         conn.execute('UPDATE downloads SET position = id WHERE position IS NULL')
     if 'last_run_at' not in existing:
@@ -283,16 +297,23 @@ def sync_videos(download_id, entries):
     ``entries`` are dicts with video_key/position/title/url/... Existing rows keep
     their downloaded state. Videos that vanished from the playlist are dropped
     unless we already archived them, in which case they are kept as unlisted.
+
+    A video that didn't work out starts over as "pending", unless it is to be left
+    alone for a while (``retry_at``) and the site lists it the same way as before.
     """
     conn = get_conn()
+    same = 'videos.listed_as IS excluded.listed_as'
+    keep = f"(videos.status = 'done' OR (videos.retry_at > :now AND {same}))"
     keys = set()
     for e in entries:
         if e['video_key'] in keys:
             continue
         keys.add(e['video_key'])
-        conn.execute("""
-            INSERT INTO videos (download_id, position, video_key, extractor, title, url, duration, folder, status)
-            VALUES (:download_id, :position, :video_key, :extractor, :title, :url, :duration, :folder, :status)
+        conn.execute(f"""
+            INSERT INTO videos (download_id, position, video_key, extractor, title, url, duration, folder, status,
+                                listed_as)
+            VALUES (:download_id, :position, :video_key, :extractor, :title, :url, :duration, :folder, :status,
+                    :listed_as)
             ON CONFLICT (download_id, video_key) DO UPDATE SET
                 position = excluded.position, listed = 1,
                 extractor = COALESCE(excluded.extractor, extractor),
@@ -300,10 +321,13 @@ def sync_videos(download_id, entries):
                 url = COALESCE(excluded.url, url),
                 duration = COALESCE(excluded.duration, duration),
                 folder = COALESCE(excluded.folder, folder),
-                error = CASE WHEN videos.status = 'done' THEN videos.error ELSE NULL END,
-                status = CASE WHEN videos.status = 'done' THEN 'done' ELSE excluded.status END
-        """, {'download_id': download_id, 'extractor': None, 'title': None, 'url': None,
-              'duration': None, 'folder': None, 'status': 'pending', **e})
+                error = CASE WHEN {keep} THEN videos.error ELSE NULL END,
+                status = CASE WHEN {keep} THEN videos.status ELSE excluded.status END,
+                retry_at = CASE WHEN {keep} THEN videos.retry_at ELSE NULL END,
+                retry_count = CASE WHEN {same} THEN videos.retry_count ELSE 0 END,
+                listed_as = excluded.listed_as
+        """, {'download_id': download_id, 'extractor': None, 'title': None, 'url': None, 'duration': None,
+              'folder': None, 'status': 'pending', 'listed_as': None, **e, 'now': now_iso()})
     for row in conn.execute('SELECT id, video_key, status FROM videos WHERE download_id = ?',
                             (download_id,)).fetchall():
         if row['video_key'] in keys:
@@ -314,6 +338,13 @@ def sync_videos(download_id, entries):
             conn.execute('DELETE FROM videos WHERE id = ?', (row['id'],))
     conn.commit()
     _bump()
+
+
+def forget_retries(download_id):
+    """Give every video of a list another chance at the next scan."""
+    conn = get_conn()
+    conn.execute('UPDATE videos SET retry_count = 0, retry_at = NULL WHERE download_id = ?', (download_id,))
+    conn.commit()
 
 
 def clear_new(download_id):

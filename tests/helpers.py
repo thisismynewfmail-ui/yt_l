@@ -139,6 +139,14 @@ class QueueCase(AppCase):
         """Add a list and let it run to its outcome."""
         return self.settle(self.add(**fields))
 
+    def check(self, download_id):
+        """Let the countdown to the next automatic check run out, and that check finish."""
+        self.assertTrue(wait_for(lambda: self.manager.tick() or self.manager.next_recheck_at))
+        self.manager._idle_since -= 300
+        self.manager.tick()
+        self.assertNotIn(self.status(download_id), ('completed', 'failed'))
+        return self.settle(download_id)
+
     def describe(self, download_id):
         return next(d for d in self.manager.snapshot() if d['id'] == download_id)
 

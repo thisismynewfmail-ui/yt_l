@@ -7,6 +7,9 @@ from core import local_library
 _CHANNEL_URL = re.compile(r'youtube\.com/(?:@|channel/|c/|user/)', re.I)
 # What YouTube calls entries whose video is gone.
 _GONE_TITLES = ('[private video]', '[deleted video]')
+# What a list can say about a video that can't be had, or not in full. Once it says
+# something else, the video is worth another try.
+_OBSTACLES = ('gone', 'is_upcoming', 'is_live', 'private', 'needs_auth', 'subscriber_only', 'premium_only')
 
 
 class Scan:
@@ -60,6 +63,7 @@ def merge(scan, sub_scans):
 def _entry(item, position, folder):
     title = item.get('title')
     gone = (title or '').lower() in _GONE_TITLES
+    states = ['gone' if gone else None, item.get('live_status'), item.get('availability')]
     return {
         'position': position,
         'video_key': str(item.get('id') or item.get('url') or title or f'#{position}'),
@@ -69,6 +73,7 @@ def _entry(item, position, folder):
         'duration': item.get('duration'),
         'folder': folder,
         'status': 'unavailable' if gone else 'pending',
+        'listed_as': next((s for s in states if s in _OBSTACLES), None),
     }
 
 

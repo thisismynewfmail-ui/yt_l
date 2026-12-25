@@ -18,6 +18,10 @@ MAX_NETWORK_FAILURES = 3
 MAX_SUBLISTS = 100
 # Errors that no other video would get past either.
 BLOCKING = ('bot_check', 'rate_limit', 'proxy')
+# Videos that are gone, left out by the settings or keep failing are asked for again
+# after this many seconds. Lists are checked every few minutes; asking for each of
+# these every time would soon get us blocked.
+RETRY_AFTER = 24 * 3600
 
 
 class DownloadWorker(threading.Thread):
@@ -42,6 +46,7 @@ class DownloadWorker(threading.Thread):
         self._stop_event = threading.Event()
         self._job = None
         self._saved = 0
+        self._unreachable = []  # videos of this run that failed to connect
 
     # ---- control -------------------------------------------------------------
     def stop(self):
@@ -75,15 +80,25 @@ class DownloadWorker(threading.Thread):
         if self._job.proxy:
             self._log('info', f'Using proxy {mask_proxy(self._job.proxy)}')
 
+        settings, before = config.run_fingerprint(entry, self.cfg), entry['tried_with'] or ''
+        self._trying_with = f'{settings} {config.surroundings_fingerprint(self.engine, self.cfg)}'
+        if before != self._trying_with:
+            # Asked for by hand, or the settings or yt-dlp changed: everything is worth another try.
+            self.db.forget_retries(self.download_id)
+        # The option to overwrite files means once, not at every check from now on.
+        overwrite = self._job.overwrites and not before.startswith(settings)
+
         session_archive = os.path.join(DATA_DIR, f'session-{self.download_id}.txt')
         remove_file(session_archive)
         try:
             entry = self._scan(entry)
-            self._archive = self._job.archive_file(entry, session_archive)
-            self._match_existing(entry)
-            if self._pending() or self._job.overwrites:
+            self._archive = self._job.archive_file(entry, session_archive, overwrite)
+            entry = self._match_existing(entry)
+            if self._due() or overwrite:
                 self._set_status('downloading')
                 self._download(self._entry())
+            elif not _have(entry) and (failed := [v for v in self._missing() if v['status'] == 'failed']):
+                raise RunFailed(failed[-1]['error'], 'fatal')  # still as it was
         finally:
             remove_file(session_archive)
         self._finish()
@@ -94,9 +109,14 @@ class DownloadWorker(threading.Thread):
             raise Stopped
         return entry
 
-    def _pending(self):
+    def _missing(self):
         return [v for v in self.db.get_videos(self.download_id)
                 if v['listed'] and v['status'] in ('pending', 'failed')]
+
+    def _due(self):
+        """The missing videos that are worth asking for now."""
+        now = self.db.now_iso()
+        return [v for v in self._missing() if (v['retry_at'] or '') <= now]
 
     # ---- step 1: what is in the list ---------------------------------------------
     def _scan(self, entry):
@@ -164,7 +184,8 @@ class DownloadWorker(threading.Thread):
                 if video['filepath'] and os.path.isfile(video['filepath']):
                     unrecorded.append(video)
                 else:
-                    updates.append((video['id'], {'status': 'pending', 'filepath': None, 'filesize': None}))
+                    updates.append((video['id'], {'status': 'pending', 'filepath': None, 'filesize': None,
+                                                  'retry_count': 0, 'retry_at': None}))
         self.db.update_videos(updates)
 
         # Tell yt-dlp about files it has no record of, so it skips them too.
@@ -176,8 +197,12 @@ class DownloadWorker(threading.Thread):
 
         self.db.refresh_counts(self.download_id)
         entry = self._entry()
-        self._log('info', f'Found "{entry["title"]}": {entry["total_videos"]} video(s), '
-                          f'{_have(entry)} already downloaded, {len(self._pending())} to get')
+        now = self.db.now_iso()
+        later = sum((v['retry_at'] or '') > now for v in self.db.get_videos(self.download_id)
+                    if v['listed'] and v['status'] != 'done')
+        self._log('info', f'Found "{entry["title"]}": {entry["total_videos"]} video(s), {_have(entry)} already '
+                          f'downloaded, {len(self._due())} to get' + (f', {later} left for later' if later else ''))
+        return entry
 
     # ---- step 3: download what is missing ----------------------------------------------
     def _download(self, entry):
@@ -186,7 +211,11 @@ class DownloadWorker(threading.Thread):
         self._current = None         # row of the video being worked on
         self._on_disk = False        # yt-dlp found its file already there
         self._failure = None         # RunFailed to raise once the process has ended
-        self._last_error = None
+        self._errors = 0
+        self._last_error = None      # leaving out videos that are gone
+        self._stray_error = None     # one that isn't about a particular video
+        self._saw_all = entry['kind'] == 'video'  # yt-dlp got to the end of the list
+        self._max_retries = config.max_retries(entry)
         self._network_failures = 0
         self._last_progress = 0.0
         os.makedirs(config.base_dir(entry, self.cfg), exist_ok=True)
@@ -196,10 +225,31 @@ class DownloadWorker(threading.Thread):
         self.db.refresh_counts(self.download_id)
         if self._failure:
             raise self._failure
-        # 101 = stopped by the user's own --max-downloads or --break-on-existing. Videos
-        # that are gone don't make the list a failure either, even if that is all of them.
-        if code not in (0, 101) and not _have(self._entry()) and self._pending():
-            message = self._last_error or f'yt-dlp stopped with exit code {code}'
+        self._judge(code)
+
+    def _judge(self, code):
+        """What yt-dlp's exit code means for the list."""
+        if code == 2:
+            raise RunFailed(clean_message(self._last_error or 'yt-dlp did not accept the arguments'), 'fatal')
+        # 101 = ended by the user's own --max-downloads or --break-on-existing, 1 = with errors.
+        if code not in (0, 1, 101) or (code == 1 and not self._errors):
+            raise RunFailed(f'yt-dlp stopped with exit code {code}', 'other')
+
+        saw_all = code == 0 or self._saw_all
+        if saw_all and not self._stray_error:
+            # Whatever is left now is left out by the settings (filters, --playlist-items, ...).
+            later = self.db.now_iso(RETRY_AFTER)
+            self.db.update_videos([(v['id'], {'retry_at': later}) for v in self._missing() if v['status'] == 'pending'])
+        if saw_all or code == 101:
+            self.db.update_download(self.download_id, tried_with=self._trying_with)
+
+        # Videos that are gone don't make the list a failure, even if that is all of them.
+        message = None
+        if not saw_all and self._stray_error:
+            message = self._stray_error
+        elif code == 1 and self._last_error and self._missing() and not _have(self._entry()):
+            message = self._last_error
+        if message:
             raise RunFailed(clean_message(message), list_failure_kind(message))
 
     def _follow(self, process):
@@ -219,8 +269,14 @@ class DownloadWorker(threading.Thread):
 
     def _on_item(self, data):
         self._current = None
+        self._saw_all = False
         self._set_live(stage='checking', item=data[0], items=data[1])
         self._log('debug', f'[download] Downloading item {data[0]} of {data[1]}')
+
+    def _on_list_end(self, line):
+        """The end of the list, or of one inside it; then another item follows."""
+        self._saw_all = True
+        self._log('debug', line)
 
     def _on_opening(self, url):
         """yt-dlp is about to look up an address: usually the next video."""
@@ -319,6 +375,7 @@ class DownloadWorker(threading.Thread):
     def _on_error(self, data):
         """One video failed, or the whole run did."""
         message, kind = clean_message(data['message']), classify(data['message'])
+        self._errors += 1
         if kind != 'unavailable':
             self._last_error = data['message']
         self._log('error', message)
@@ -327,12 +384,16 @@ class DownloadWorker(threading.Thread):
             return
         video = self._videos.get(data['video_id']) or self._current
         if not video:
+            self._stray_error = data['message']
             return
         self._current = video
-        self._update_current(status='unavailable' if kind == 'unavailable' else 'failed', error=message)
+        gone, tries = kind == 'unavailable', video['retry_count'] + 1
+        self._update_current(status='unavailable' if gone else 'failed', error=message, retry_count=tries,
+                             retry_at=self.db.now_iso(RETRY_AFTER) if gone or tries > self._max_retries else None)
         self._current = None
         self.db.refresh_counts(self.download_id)
         if kind == 'network':
+            self._unreachable.append(video)
             self._network_failures += 1
             if self._network_failures >= MAX_NETWORK_FAILURES:
                 self._failure = RunFailed(message, kind)
@@ -374,6 +435,10 @@ class DownloadWorker(threading.Thread):
     def _handle_failure(self, message, kind):
         if self.stopping:
             return
+        if kind == 'network':
+            # The connection is to blame, so this try doesn't count against the videos.
+            self.db.update_videos([(v['id'], {'retry_count': v['retry_count'] - 1, 'retry_at': None})
+                                   for v in self._unreachable])
         job, switched = self._job, False
         if job and kind in (*BLOCKING, 'network') and not job.brings_own_proxy:
             # A flagged address or a dead proxy is worthless from here on.

@@ -180,6 +180,25 @@ class TroubleTest(QueueCase):
         result = self.run_list(url='https://site/other')
         self.assertEqual((result['status'], result['failed']), ('rate_limited', 3))
 
+    def test_a_run_that_did_not_work_is_not_called_finished(self):
+        """... even if the list already has files."""
+        self.site(self.LIST, title='A list', videos=['a First'])
+        entry = self.run_list()['id']
+        videos = ['a First', 'b Second', 'c Third']
+        for reason, args, site in (
+                ('invalid merge output format "xyz" given', '--merge-output-format xyz', {}),
+                ('yt-dlp stopped with exit code 3', '', {'exit': 3}),
+                ('yt-dlp stopped with exit code 1', '', {'exit': 1}),
+                ('[Site:list] A list: Unable to download API page', '',
+                 {'download_error': 'Unable to download API page'})):
+            with self.subTest(reason):
+                self.site(self.LIST, title='A list', videos=videos, **site)
+                self.manager.update_settings(entry, args=args, max_retries=0)
+                self.manager.recheck(entry)
+                result = self.settle(entry)
+                self.assertEqual((result['status'], result['error']), ('failed', reason))
+                videos.append(f'{len(videos)} One more')
+
     def test_lists_that_cannot_be_read(self):
         self.site(self.LIST, error='HTTP Error 404: Not Found')
         self.assertEqual(self.run_list()['status'], 'failed')

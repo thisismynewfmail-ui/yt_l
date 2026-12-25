@@ -73,9 +73,9 @@ export function describeNow(d, live = store.liveOf(d.id)) {
       }
       const troubles = [d.failed && `${d.failed} failed`, d.unavailable && `${d.unavailable} unavailable`].filter(Boolean).join(', ');
       const left = Math.max(0, d.total - d.done - d.failed - d.unavailable);  // filters, --max-downloads
-      const notes = [troubles && `${troubles}; tried again at every check`, left && `${plural(left, 'video')} left out by the download settings`].filter(Boolean);
+      const notes = [troubles && `${troubles}; tried again once a day or with CHECK`, left && `${plural(left, 'video')} left out by the download settings`].filter(Boolean);
       if (notes.length) return { tag: 'Finished', text: notes.join('. '), dim: again };
-      return { tag: 'Up to date', text: d.kind === 'video' ? 'The video is downloaded' : 'Every video is downloaded', dim: again };
+      return { tag: 'Up to date', text: d.kind === 'video' ? 'The video is downloaded' : 'Every video is downloaded', dim: d.kind === 'video' ? '' : again };
     }
     case 'failed':
       return { tag: 'Failed', text: d.error || 'Something went wrong' };
@@ -117,8 +117,8 @@ const CELL = `
         ${readout('checked', 'Last check', 'When the list was last gone through completely', 'span2')}
         ${readout('fresh', 'New', 'Videos saved by the latest run that found something')}
         ${readout('todo', 'To get', 'Videos that are not downloaded yet')}
-        ${readout('failed', 'Failed', 'Videos that failed; they are tried again at the next check')}
-        ${readout('gone', 'Gone', 'Private, removed or blocked videos that can not be downloaded')}
+        ${readout('failed', 'Failed', 'Videos that failed. They are tried again at the next checks, and later once a day')}
+        ${readout('gone', 'Gone', 'Private, removed or blocked videos that can not be downloaded. They are tried again once a day')}
         ${readout('size', 'On disk', 'Size of the downloaded files')}
         ${readout('folder', 'Folder', 'Where the files go. Click to open the folder', 'cell-folder')}
       </dl>
@@ -136,7 +136,7 @@ const CELL = `
         <button class="lever amber skip-lever" type="button" role="switch" data-part="skip" data-hint="Pass over this list until you switch SKIP off again"><span class="lever-track"><i class="lever-knob"></i></span>Skip</button>
         <button class="btn" type="button" data-part="pause"></button>
         <button class="btn" type="button" data-part="nowBtn" data-hint="Move this list to the front and start it">${icon('now')}Run now</button>
-        <button class="btn" type="button" data-part="recheck" data-hint="Look for new videos and retry failed ones">${icon('recheck')}Check</button>
+        <button class="btn" type="button" data-part="recheck" data-hint="Look for new videos now, and try everything that is missing again">${icon('recheck')}Check</button>
         <button class="btn" type="button" data-part="files" data-hint="See every video in this list">${icon('files')}Files</button>
         <button class="btn" type="button" data-part="config" aria-expanded="false" data-hint="Name, address, folder, archive and more">${icon('gear')}Config</button>
         <span class="gap"></span>

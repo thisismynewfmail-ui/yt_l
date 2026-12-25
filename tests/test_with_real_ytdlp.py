@@ -24,10 +24,11 @@ class RealYtdlpTest(QueueCase):
 
     def setUp(self):
         super().setUp()
-        case = self
+        case, self.requests = self, []
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
+                case.requests.append(self.path)
                 if self.path == '/feed.xml':
                     items = ''.join(f'<item><title>{t}</title><guid>{n}</guid><link>{case.url}/{n}.mp4</link></item>'
                                     for n, t in enumerate(case.TITLES, 1))
@@ -74,11 +75,29 @@ class RealYtdlpTest(QueueCase):
         self.assertEqual([(v['title'], v['status'], v['filesize']) for v in videos],
                          [('First: part 1/2', 'done', len(VIDEO)), ('Second', 'unavailable', None),
                           ('Käse 100%', 'done', len(VIDEO))])
+        # An automatic check only looks at the list.
+        self.requests.clear()
+        self.assertEqual(self.check(result['id'])['unavailable'], 1)
+        self.assertEqual(self.requests, ['/feed.xml'])
         # Forgotten and added again without its archive: found by title.
         self.manager.remove_download(result['id'])
         os.remove(os.path.join(self.out, '.archive.txt'))
         again = self.run_list(url=f'{self.url}/feed.xml', args='-f best --fixup never')
         self.assertEqual((again['done'], again['new']), (2, 0))
+
+    def test_what_the_arguments_leave_out(self):
+        args = '-f best --fixup never'
+        entry = self.run_list(url=f'{self.url}/feed.xml', args=f'{args} --max-downloads 1')['id']
+        self.assertEqual([self.describe(entry)[k] for k in ('status', 'done', 'unavailable')], ['completed', 1, 0])
+        self.assertEqual([self.check(entry)[k] for k in ('status', 'done', 'unavailable')], ['completed', 2, 1])
+        self.manager.update_settings(entry, args=f'{args} --playlist-items 1,3')
+        self.assertEqual([self.check(entry)[k] for k in ('status', 'done', 'unavailable')], ['completed', 2, 0])
+        self.requests.clear()
+        self.assertEqual(self.check(entry)['status'], 'completed')
+        self.assertEqual(self.requests, ['/feed.xml'])
+        self.manager.update_settings(entry, args=f'{args} --merge-output-format xyz')
+        result = self.check(entry)
+        self.assertEqual((result['status'], result['error']), ('failed', 'invalid merge output format "xyz" given'))
 
     def test_stopping_during_a_pause(self):
         entry = self.add(url=f'{self.url}/feed.xml', args='-f best --fixup never --sleep-interval 60')

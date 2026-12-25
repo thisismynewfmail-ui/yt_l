@@ -1,5 +1,6 @@
 """Application settings: defaults, validation, and where files are written."""
 
+import hashlib
 import os
 import re
 
@@ -9,7 +10,7 @@ from core.ytdlp_args import ArgumentError, check_args, has_option, normalize_arg
 from models import db
 
 APP_NAME = 'Media Downloader'
-APP_VERSION = '3.0.2'
+APP_VERSION = '3.0.3'
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 DEFAULT_ARGS = (
@@ -48,6 +49,10 @@ DEFAULTS = {
     # proxies are not used while cookies are applied unless this is turned on.
     'proxy_with_cookies': 'false',
 }
+
+# What shapes a list's run: its own settings, and the general ones.
+RUN_SETTINGS = ('args', 'download_dir', 'subfolder', 'archive')
+GLOBAL_RUN_SETTINGS = ('cookies_file', 'output_dir', 'filename_template', 'archive_enabled')
 
 _BOOLEANS = ('archive_enabled', 'auto_recheck', 'queue_held', 'scheduled_restart_enabled',
              'engine_auto_install', 'engine_update_on_start', 'proxy_with_cookies')
@@ -219,6 +224,27 @@ def args_to_store(text, cfg):
     if split_args(text) == split_args(cfg.get('default_args', DEFAULT_ARGS)):
         return None
     return text
+
+
+def run_fingerprint(entry, cfg):
+    """A text that is different whenever a list would be run in a different way."""
+    own = {**entry, 'args': effective_args(entry, cfg)}
+    return _digest([own[k] for k in ('url', *RUN_SETTINGS)] + [cfg.get(k) for k in GLOBAL_RUN_SETTINGS])
+
+
+def surroundings_fingerprint(engine, cfg):
+    """The same for everything else that can make a difference to the site or for yt-dlp."""
+    return _digest([engine.installed, cfg.get('proxy_mode'), cfg.get('proxy_list')])
+
+
+def _digest(values):
+    return hashlib.sha256(repr(values).encode()).hexdigest()
+
+
+def max_retries(entry):
+    """How often something that fails is tried again soon."""
+    limit = entry.get('max_retries')
+    return 3 if limit is None else limit
 
 
 def archive_enabled(entry, cfg):

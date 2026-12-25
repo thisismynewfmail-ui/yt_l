@@ -25,6 +25,13 @@ class ParseTest(unittest.TestCase):
         self.assertEqual([(e['position'], e['video_key'], e['status'], e['folder']) for e in scan.entries],
                          [(1, 'a', 'pending', 'Mix'), (2, 'b', 'unavailable', 'Mix'), (3, 'c', 'pending', 'Mix')])
 
+    def test_why_a_video_cannot_be_had_yet(self):
+        scan = S.parse({'_type': 'playlist', 'title': 'Mix', 'entries': [
+            flat('a', '[Deleted video]'), flat('b', 'Soon', live_status='is_upcoming', availability='subscriber_only'),
+            flat('c', 'Members first', availability='subscriber_only'), flat('d', 'Over', live_status='was_live'),
+            flat('e', 'Plain', availability='public')]})
+        self.assertEqual([e['listed_as'] for e in scan.entries], ['gone', 'is_upcoming', 'subscriber_only', None, None])
+
     def test_channel_tabs_are_flattened(self):
         scan = S.parse({'_type': 'playlist', 'id': '@me', 'title': 'Me', 'webpage_url': 'https://www.youtube.com/@me',
                         'entries': [
