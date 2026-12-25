@@ -10,7 +10,7 @@ import { icon } from './icons.js';
 import { rest } from './messages.js';
 import { currentPage, openPage, PAGES, togglePage } from './panel.js';
 import { describeGear, GEAR } from './pages/engine.js';
-import { describeNow, modeOf } from './queue.js';
+import { describeNow, modeOf, timedOutList } from './queue.js';
 import { store } from './store.js';
 
 /** The running list worth talking about: the one on show, else the first. */
@@ -209,14 +209,15 @@ export class Ammo {
     setClass(this.lamp, 'lit', Boolean(list) || store.state.engine.updating);
     const now = list ? describeNow(list) : null;
     const { stats, engine } = store.state;
+    const waiting = !list && !stats.held && !engine.updating && timedOutList();
     const idle = !total;
-    setText(p.state, now ? `${now.tag}${store.lists.filter((d) => store.liveOf(d.id)).length > 1 ? ' +' : ''}` : engine.updating ? 'Engine update' : stats.held ? 'On hold' : 'Standby');
+    setText(p.state, now ? `${now.tag}${store.lists.filter((d) => store.liveOf(d.id)).length > 1 ? ' +' : ''}` : engine.updating ? 'Engine update' : stats.held ? 'On hold' : waiting ? 'Timeout' : 'Standby');
     const working = engine.updating && engine.activity?.speed;
-    setText(p.speed, total ? speed(total) : now && modeOf(list) === 'sleep' ? now.num : working ? speed(engine.activity.speed) : now ? '...' : 'IDLE');
-    setClass(p.speed, 'idle', idle && !now && !working);
-    setText(p.eta, now?.left ? `${now.left} left` : now && modeOf(list) === 'sleep' ? 'until the next download'
+    setText(p.speed, total ? speed(total) : now && modeOf(list) === 'sleep' ? now.num : working ? speed(engine.activity.speed) : now ? '...' : waiting ? describeNow(waiting).num : 'IDLE');
+    setClass(p.speed, 'idle', idle && !now && !working && !waiting);
+    setText(p.eta, now?.left ? `${now.left} left` : now && modeOf(list) === 'sleep' ? 'until the next download' : waiting ? 'until it goes on'
       : !now && stats.next_recheck_at && !stats.held ? `next check ${clock(stats.next_recheck_at - store.now())}` : working ? engine.activity.component : '');
-    this.#speak(list, now);
+    this.#speak(list, now, waiting);
   }
 
   drawGraph() {
@@ -241,7 +242,7 @@ export class Ammo {
   }
 
   /** Keep the message bar and the browser tab in step with what is going on. */
-  #speak(list, now) {
+  #speak(list, now, waiting) {
     const { stats, engine } = store.state;
     const name = 'Media Downloader';
     if (list) {
@@ -254,11 +255,12 @@ export class Ammo {
       document.title = mode === 'run' ? `${now.num} ${list.label}` : `${now.tag} - ${name}`;
       return;
     }
-    document.title = stats.held ? `On hold - ${name}` : name;
+    document.title = stats.held ? `On hold - ${name}` : waiting ? `Timeout - ${name}` : name;
     if (engine.updating) rest(`Engine: ${engine.activity?.component || 'updating'} ${engine.activity?.phase || ''}`);
     else if (!engine.ready) rest('yt-dlp is missing. Press UPDATE on the ENGINE page', 'error');
     else if (stats.held) rest('Queue on hold. Press RELEASE to continue', 'warning');
     else if (!store.lists.length) rest('The queue is empty. Press ADD LIST to begin');
+    else if (waiting) rest(`Timeout. ${waiting.continues_with ? `Continuing with ${waiting.continues_with}` : 'Trying again'} in ${describeNow(waiting).num}`, 'warning');
     else if (stats.failed) rest(`${plural(stats.failed, 'list')} failed. See the red cells`, 'error');
     else if (stats.next_recheck_at) rest(`Nothing left to do. Next check in ${clock(stats.next_recheck_at - store.now())}`);
     else if (stats.rate_limited) rest('Waiting to try again');

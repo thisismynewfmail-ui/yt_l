@@ -6,10 +6,11 @@ import time
 
 import config
 from core import local_library
-from core.download_worker import DownloadWorker
+from core.download_worker import DownloadWorker, run_archive
 from core.engine_manager import EngineManager
 from core.error_handler import ErrorHandler
 from core.proxy_manager import ProxyManager
+from core.ytdlp_job import remove_file
 
 RUNNING = ('extracting', 'downloading')
 FINISHED = ('completed', 'failed')
@@ -27,7 +28,7 @@ class DownloadManager:
         self.on_change = lambda: None  # told about changes that don't touch the database
         self.engine = EngineManager(config.APP_NAME, config.APP_VERSION, log=self._emit, on_change=self._engine_changed)
         self.proxies = ProxyManager(config=cfg, log_callback=self._emit)
-        self.errors = ErrorHandler(db, self._log)
+        self.errors = ErrorHandler(db, self._log, lambda: int(self.config['timeout_wait']))
         self._workers = {}
         # Serialises commands (pause, skip, remove, ...) with starting new work.
         self._lock = threading.RLock()
@@ -66,6 +67,10 @@ class DownloadManager:
             for download_id in list(self._workers):
                 if affects_all or (new_defaults and self._get(download_id)['args'] is None):
                     self._restart_worker(download_id)
+            change = int(cfg['timeout_wait']) - int(before['timeout_wait'])
+            for entry in self.db.get_timed_out() if change else ():
+                if not entry['proxy_rotations']:  # those only wait a few seconds
+                    self.db.move_retry(entry['id'], change)
         self._wake.set()
 
     def _recover_interrupted(self):
@@ -111,13 +116,19 @@ class DownloadManager:
                 self._idle_since = None
                 return
             waiting = self.db.next_runnable()
-            if waiting and not self.engine.ready:
+            timed_out = [d for d in self.db.get_timed_out() if d['id'] not in self._workers]
+            over = [d for d in timed_out if (d['retry_at'] or '') <= self.db.now_iso()]
+            if (waiting or over) and not self.engine.ready:
                 if not self._waiting_for_engine:
                     self._waiting_for_engine = True
                     self._log(None, 'warning', 'Downloads start as soon as yt-dlp is installed (see the ENGINE panel)')
                 return
             self._waiting_for_engine = False
-            free = int(self.config.get('max_concurrent', 1)) - len(self._workers)
+            # A list that waits for the site to answer again keeps its turn. Starting another
+            # one meanwhile would only prolong it, and the first would have to queue again.
+            for entry in over:
+                self._start_worker(entry['id'], resume=bool(entry['pass_with']))
+            free = int(self.config.get('max_concurrent', 1)) - len(self._workers) - (len(timed_out) - len(over))
             for entry in [d for d in waiting if d['id'] not in self._workers][:max(free, 0)]:
                 self._start_worker(entry['id'])
             self._recheck_when_idle()
@@ -125,15 +136,15 @@ class DownloadManager:
     def _end_cooldowns(self):
         now = self.db.now_iso()
         for entry in self.db.get_downloads_by_status('rate_limited'):
-            if not entry['skip'] and (entry['retry_at'] or '') <= now:
+            if not entry['skip'] and not entry['timeouts'] and (entry['retry_at'] or '') <= now:
                 self.db.set_status(entry['id'], 'queued', error_message=None, retry_at=None)
                 self._log(entry['id'], 'info', 'Cool-down over, back in the queue')
 
-    def _start_worker(self, download_id):
+    def _start_worker(self, download_id, resume=False):
         worker = DownloadWorker(download_id, dict(self.config), self.engine, self.proxies, self.errors,
-                                self.db, self._log)
+                                self.db, self._log, resume=resume)
         self._workers[download_id] = worker
-        self.db.set_status(download_id, 'extracting', error_message=None)
+        self.db.set_status(download_id, 'downloading' if resume else 'extracting', error_message=None, retry_at=None)
         worker.start()
 
     def _stop_worker(self, download_id, status='queued'):
@@ -241,9 +252,15 @@ class DownloadManager:
     def resume(self, download_id):
         with self._lock:
             entry = self._get(download_id)
-            if entry['status'] in ('paused', 'failed', 'rate_limited'):
+            if entry['status'] == 'paused':  # goes on where it was
+                self.db.set_status(download_id, 'queued', retry_count=0, proxy_rotations=0, timeouts=0,
+                                   error_message=None, retry_at=None)
+            elif entry['status'] in ('failed', 'rate_limited'):
                 self._queue_fresh(download_id)
-                self._log(download_id, 'info', 'Back in the queue')
+            else:
+                return
+            self._log(download_id, 'info', 'Back in the queue')
+        self._wake.set()
 
     def recheck(self, download_id):
         """Run a list again from the top (also used to retry a failed one)."""
@@ -260,15 +277,22 @@ class DownloadManager:
             self.move(download_id, 'top')
             if entry['skip']:
                 self.db.update_download(download_id, skip=0)
-            if entry['status'] not in RUNNING:
+            if entry['status'] == 'rate_limited' and entry['timeouts']:
+                self.db.update_download(download_id, retry_at=self.db.now_iso())  # wait no longer
+                if self.held:
+                    self.set_held(False)
+            elif entry['status'] not in RUNNING:
                 self._stop_worker(download_id)  # one that just finished may still be winding down
                 self._queue_fresh(download_id)
                 if self.held:
                     self.set_held(False)
-                if len(self._workers) >= int(self.config.get('max_concurrent', 1)):
+                timed_out = [d['id'] for d in self.db.get_timed_out()]
+                if len({*self._workers, *timed_out}) >= int(self.config.get('max_concurrent', 1)):
                     order = [d['id'] for d in self.db.get_all_downloads()]
-                    yielding = max(self._workers, key=order.index)
+                    yielding = max(timed_out or self._workers, key=order.index)
                     self._stop_worker(yielding)
+                    if yielding in timed_out:
+                        self.db.set_status(yielding, 'queued', error_message=None, retry_at=None)
                     self._log(yielding, 'info', 'Made way for another list; continues afterwards')
             self._log(download_id, 'info', 'Moved to the front')
         self._wake.set()
@@ -282,6 +306,9 @@ class DownloadManager:
             self.db.update_download(download_id, skip=int(bool(skip)))
             if skip:
                 self._stop_worker(download_id)
+                entry = self._get(download_id)
+                if entry['status'] == 'rate_limited' and entry['timeouts']:  # gives up its turn
+                    self.db.set_status(download_id, 'queued', error_message=None, retry_at=None)
             self._idle_since = None
             self._log(download_id, 'info', 'Skipped until switched back on' if skip else 'No longer skipped')
         self._wake.set()
@@ -293,6 +320,7 @@ class DownloadManager:
             entry = self._get(download_id)
             self._stop_worker(download_id)
             self.db.delete_download(download_id)
+            remove_file(run_archive(download_id))
             self._log(None, 'info', f'Removed "{entry["name"] or entry["title"] or entry["url"]}" '
                                     f'(downloaded files were kept)')
         self._wake.set()
@@ -311,7 +339,8 @@ class DownloadManager:
     def _queue_fresh(self, download_id, again=False, retry=True):
         """Back into the queue with a clean slate. ``again`` counts it as another check.
         ``retry`` also tries the videos again that didn't work out a short while ago."""
-        fields = dict(status='queued', retry_count=0, proxy_rotations=0, error_message=None, retry_at=None)
+        fields = dict(status='queued', retry_count=0, proxy_rotations=0, timeouts=0, pass_with=None,
+                      error_message=None, retry_at=None)
         if retry:
             fields['tried_with'] = None
         if again:
@@ -374,6 +403,8 @@ class DownloadManager:
             'last_run_at': entry['last_run_at'], 'last_download_at': entry['last_download_at'],
             'created_at': entry['created_at'], 'recheck_count': entry['recheck_count'] or 0,
             'retry_at': entry['retry_at'] if entry['status'] == 'rate_limited' else None,
+            'timeouts': entry['timeouts'] if entry['status'] == 'rate_limited' else 0,
+            'continues_with': entry['current_video'] if entry['status'] == 'rate_limited' else None,
             'error': entry['error_message'],
         }
 

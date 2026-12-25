@@ -5,19 +5,24 @@ import os
 import threading
 
 import config
-from core.error_handler import classify, clean_message
+from core.error_handler import TIMEOUTS, classify, clean_message
 from core.output_parser import INSTRUMENTATION, parse_line, strip_ansi
 from core.ytdlp_args import ArgumentError, check_args, has_option, option_value, scan_args
 
 OVERWRITE_OPTIONS = ('--force-overwrites', '--yes-overwrites')
+# Without this, yt-dlp leaves out the pieces of a video it can't get and saves the rest
+# as if it were complete. Live recordings do have pieces missing.
+WHOLE_VIDEOS = '--abort-on-unavailable-fragments'
 
 
 class RunFailed(Exception):
-    """The run can't continue; ``kind`` is an error_handler classification."""
+    """The run can't continue; ``kind`` is an error_handler classification and
+    ``video`` the title of the video it was working on."""
 
-    def __init__(self, message, kind):
+    def __init__(self, message, kind, video=None):
         super().__init__(message)
         self.kind = kind
+        self.video = video
 
 
 class Stopped(Exception):
@@ -99,13 +104,23 @@ class Job:
             return config.archive_path(entry, self.cfg)
         return session_archive
 
-    def download_args(self, entry, archive, instrumented=True):
+    @property
+    def can_leave_out(self):
+        """Whether an archive with extra lines makes yt-dlp pass over those videos."""
+        return not has_option(self.tokens, '--no-download-archive', '--break-on-existing')
+
+    def download_args(self, entry, archive, instrumented=True, run_archive=None):
         """Everything passed to yt-dlp for a download, after the executable. The
-        user's own arguments come after the app's, so they win where both apply."""
+        user's own arguments come after the app's, so they win where both apply.
+        ``run_archive`` is used in place of any other archive."""
         args = ['--output', config.output_template(entry, self.cfg)]
-        if archive and not has_option(self.tokens, '--download-archive'):
+        if not has_option(self.tokens, '--live-from-start'):
+            args.append(WHOLE_VIDEOS)
+        if archive and not run_archive and not has_option(self.tokens, '--download-archive'):
             args += ['--download-archive', archive]
         args += [*self._connection_args(), *self.tokens]
+        if run_archive:
+            args += ['--download-archive', run_archive]
         return [*args, *(INSTRUMENTATION if instrumented else ()), '--', entry['url']]
 
     # ---- listing -------------------------------------------------------------
@@ -130,14 +145,17 @@ class Job:
         args = [*self._connection_args(), *scan_args(self.tokens), '--flat-playlist', '--dump-single-json',
                 '--no-progress', '--color', 'never', '--encoding', 'utf-8', '--', url]
         output = self.spawn(args, lambda process: process.communicate(on_line), merge_stderr=False)
+        # If a site refuses only a later page, yt-dlp prints the list without what is on it.
+        # Taking that for the whole list would lose the rest.
+        timeout = next((m for m in errors if classify(m) in TIMEOUTS), None)
         # The listing is the last line; options such as --print could add others.
-        for line in reversed(output.splitlines()):
+        for line in () if timeout else reversed(output.splitlines()):
             if line.startswith('{'):
                 try:
                     return json.loads(line)
                 except ValueError:
                     break
-        message = errors[-1] if errors else 'yt-dlp returned nothing for this address'
+        message = timeout or (errors[-1] if errors else 'yt-dlp returned nothing for this address')
         raise RunFailed(clean_message(message), list_failure_kind(message))
 
 

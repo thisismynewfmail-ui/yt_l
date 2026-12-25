@@ -12,7 +12,11 @@ BOT_CHECK_SIGNALS = (
 )
 RATE_LIMIT_SIGNALS = (
     'http error 429', 'too many requests', 'rate limit', 'rate-limit', 'ratelimit',
-    'please slow down', 'you are downloading too fast',
+    'please slow down', 'you are downloading too fast', 'http error 503', 'ip is likely being blocked',
+)
+# The site doesn't answer at all.
+TIMEOUT_SIGNALS = (
+    'timed out', 'timeouterror', 'http error 408', 'http error 504', 'http error 522', 'http error 524',
 )
 PROXY_SIGNALS = (
     'unable to connect to proxy', 'cannot connect to proxy', 'tunnel connection failed',
@@ -20,7 +24,7 @@ PROXY_SIGNALS = (
 )
 NETWORK_SIGNALS = (
     'http error 403', 'http error 5', 'connection reset', 'connection refused',
-    'connection aborted', 'timed out', 'temporary failure in name resolution',
+    'connection aborted', 'temporary failure in name resolution',
     'name or service not known', 'getaddrinfo failed', 'network is unreachable',
     'unable to connect', 'remote end closed connection', 'incompleteread',
 )
@@ -41,7 +45,10 @@ FATAL_SIGNALS = (
     'requested format is not available',
 )
 
-# Cool-down used when there is no fresh proxy to switch to.
+# The site doesn't let us through at the moment. That passes, so these are waited out
+# (the "timeout wait" setting) for as long as it takes and never end in failure.
+TIMEOUTS = ('rate_limit', 'timeout', 'bot_check')
+# Cool-down after connection trouble when there is no fresh proxy to switch to.
 BACKOFF_SCHEDULE = (300, 900, 1800)
 # Pause before retrying on a fresh proxy: that IP isn't subject to the limit.
 PROXY_SWITCH_DELAY = 20
@@ -53,12 +60,12 @@ RETRY_DELAY = 15
 
 
 def classify(message):
-    """Return bot_check | rate_limit | proxy | network | unavailable | fatal | other."""
+    """Return bot_check | rate_limit | proxy | timeout | network | unavailable | fatal | other."""
     low = str(message).lower().replace('\u2019', "'")
     # Order matters: YouTube words its rate limit as "Video unavailable ... rate-limited".
     for kind, signals in (('bot_check', BOT_CHECK_SIGNALS), ('rate_limit', RATE_LIMIT_SIGNALS),
                           ('unavailable', UNAVAILABLE_SIGNALS), ('fatal', FATAL_SIGNALS),
-                          ('proxy', PROXY_SIGNALS), ('network', NETWORK_SIGNALS)):
+                          ('proxy', PROXY_SIGNALS), ('timeout', TIMEOUT_SIGNALS), ('network', NETWORK_SIGNALS)):
         if any(s in low for s in signals):
             return kind
     return 'other'
@@ -66,7 +73,7 @@ def classify(message):
 
 def clean_message(message):
     """Trim yt-dlp's bug-report boilerplate off an error."""
-    text = re.sub(r'^ERROR:\s*', '', str(message).strip())
+    text = re.sub(r'^(?:ERROR:\s*)?(?:\[download\] Got error: )?', '', str(message).strip())
     text = re.split(r'\s*(?:;|\.)\s*please report this issue on|\s*\(caused by ', text, maxsplit=1)[0]
     return text.strip()
 
@@ -78,20 +85,25 @@ class ErrorHandler:
     dispatcher, so they survive a restart of the app.
     """
 
-    def __init__(self, db, log):
+    def __init__(self, db, log, timeout_wait):
         self.db = db
         self._log = log
+        self._timeout_wait = timeout_wait  # returns the current setting, in seconds
 
-    def handle(self, download_id, message, kind, proxy_switched=False, progressed=False):
+    def handle(self, download_id, message, kind, proxy_switched=False, progressed=False, video=None):
         """``proxy_switched``: already moved to a fresh proxy, so retry soon.
-        ``progressed``: videos were saved this run, so the retry budget resets."""
+        ``progressed``: videos were saved this run, so the retry budget resets.
+        ``video``: the title of the video it happened with, which is up next again."""
         entry = self.db.get_download(download_id)
         if not entry:
             return
         if kind == 'fatal':
             return self._fail(download_id, message)
+        rotation = (0 if progressed else entry.get('proxy_rotations') or 0) + 1
+        if kind in TIMEOUTS:
+            return self._wait(entry, message, video, progressed,
+                              rotation if proxy_switched and rotation <= MAX_PROXY_ROTATIONS else 0)
         if proxy_switched:
-            rotation = (0 if progressed else entry.get('proxy_rotations') or 0) + 1
             if rotation > MAX_PROXY_ROTATIONS:
                 return self._fail(download_id, f'Tried {MAX_PROXY_ROTATIONS} proxies, still blocked: {message}')
             return self._cool_down(
@@ -102,9 +114,20 @@ class ErrorHandler:
         limit = config.max_retries(entry)
         if attempt > limit:
             return self._fail(download_id, message)
-        blocked = kind in ('bot_check', 'rate_limit', 'proxy', 'network')
-        delay = BACKOFF_SCHEDULE[min(attempt, len(BACKOFF_SCHEDULE)) - 1] if blocked else RETRY_DELAY
+        connection = kind in ('proxy', 'network')
+        delay = BACKOFF_SCHEDULE[min(attempt, len(BACKOFF_SCHEDULE)) - 1] if connection else RETRY_DELAY
         self._cool_down(download_id, message, delay, f'attempt {attempt} of {limit}', retry_count=attempt)
+
+    def _wait(self, entry, message, video, progressed, rotation):
+        """Pause, then go on with the same video. ``rotation``: which fresh proxy is up next, if any."""
+        timeouts = (0 if progressed else entry['timeouts']) + 1
+        delay = PROXY_SWITCH_DELAY if rotation else self._timeout_wait()
+        self.db.set_status(entry['id'], 'rate_limited', error_message=message, retry_at=self.db.now_iso(delay),
+                           timeouts=timeouts, proxy_rotations=rotation, current_video=video)
+        self._log(entry['id'], 'warning',
+                  f'{message} -- waiting {delay} seconds, then continuing ' + (f'with "{video}"' if video else 'here')
+                  + (f' (proxy {rotation} of {MAX_PROXY_ROTATIONS})' if rotation else '')
+                  + (f' (timeout {timeouts} in a row)' if timeouts > 1 else ''))
 
     def _fail(self, download_id, message):
         self.db.set_status(download_id, 'failed', error_message=message, retry_at=None)

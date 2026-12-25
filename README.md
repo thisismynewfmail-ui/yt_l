@@ -66,6 +66,17 @@ pointed out when you press APPLY.
 Playlists and channels get a folder of their own inside the download folder; single videos go straight into it. The file
 `.archive.txt` there lists what has been downloaded, so files you move or delete are not fetched again.
 
+## Timeouts
+
+When a site says "too many requests" or stops answering, the app stops at once and waits. The time is the **Timeout wait** on
+the SETTINGS page, in seconds (300 unless you change it; APPLY also changes a pause that has already begun). Then it goes on
+with **the same video**, and if the site still refuses, it waits again, as often as it takes. Nothing is skipped: the next
+video only gets its turn once this one is done, a file that was half finished is continued, and no other list starts in the
+meantime. The cell shows which video is up next and the time left; RUN NOW goes on right away. If a site wants you to prove
+that you are not a bot and no proxy gets past that, the app waits in the same way.
+
+*Retries after an error* in a list's CONFIG is for other errors, such as a video that is broken.
+
 ## Cookies
 
 For videos that need you to be signed in, export your cookies as a `cookies.txt` file (Netscape format), enter its location
@@ -90,8 +101,9 @@ program once the new one is known to run. Downloads in progress are not interrup
 ## Proxies
 
 On **AUTO** the app connects directly. When a site blocks it, it switches to a proxy for a while: one from your own list, or
-a public one if you have none. Public proxies are run by strangers, so they are not used while cookies are applied unless you
-allow it. **OFF** never uses a proxy, **ALWAYS** always does.
+a public one if you have none. "Too many requests" and timeouts are waited out instead, unless you have a list of your own.
+Public proxies are run by strangers, so they are not used while cookies are applied unless you allow it. **OFF** never uses a
+proxy, **ALWAYS** always does.
 
 ## Good to know
 
