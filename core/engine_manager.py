@@ -275,7 +275,8 @@ class EngineManager:
 
     @property
     def update_in_progress(self):
-        return bool(self._thread and self._thread.is_alive())
+        thread = self._thread  # it clears itself when done
+        return bool(thread and thread.is_alive())
 
     def wait_until_detected(self, timeout=None):
         return self._detected.wait(timeout)
@@ -351,8 +352,9 @@ class EngineManager:
         return False
 
     def join_update(self, timeout=None):
-        if self._thread:
-            self._thread.join(timeout)
+        thread = self._thread
+        if thread:
+            thread.join(timeout)
 
     def _update(self, components):
         self.log(RULE)
@@ -361,6 +363,8 @@ class EngineManager:
         failures = 0
         try:
             for component in components:
+                if self._cancel.is_set():
+                    raise _Cancelled
                 self._activity = {'component': component.key, 'phase': 'checking'}
                 self._on_change()
                 try:

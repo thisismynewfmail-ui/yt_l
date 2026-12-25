@@ -1,5 +1,6 @@
 """The JSON API behind the UI."""
 
+import ctypes
 import os
 import re
 import shutil
@@ -486,7 +487,10 @@ def _is_dir(entry):
 def _drives():
     if os.name != 'nt':
         return []
-    return [f'{letter}:\\' for letter in string.ascii_uppercase if os.path.isdir(f'{letter}:\\')]
+    # Only asks which letters are in use; looking at each drive could take minutes
+    # when a network drive is offline.
+    in_use = ctypes.windll.kernel32.GetLogicalDrives()
+    return [f'{letter}:\\' for n, letter in enumerate(string.ascii_uppercase) if in_use >> n & 1]
 
 
 def _open_in_file_manager(folder):

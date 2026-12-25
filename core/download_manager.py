@@ -104,6 +104,9 @@ class DownloadManager:
         """One round of queue-keeping."""
         with self._lock:
             for download_id in [i for i, w in self._workers.items() if not w.is_alive()]:
+                entry = self.db.get_download(download_id)
+                if entry and entry['status'] in RUNNING:  # it could not even save its outcome
+                    self.db.set_status(download_id, 'failed', error_message='Stopped unexpectedly (see the log)')
                 del self._workers[download_id]
                 self.on_change()
             self._end_cooldowns()
@@ -169,7 +172,7 @@ class DownloadManager:
         delay = int(self.config.get('restart_delay', 300))
         if self._idle_since is None:
             self._idle_since = time.time()
-            self._log(None, 'info', f'All lists are up to date. Checking them again in {_duration(delay)}')
+            self._log(None, 'info', f'Nothing left to do. Checking all lists again in {_duration(delay)}')
             self.on_change()
         elif time.time() - self._idle_since >= delay:
             self._requeue(candidates)
@@ -189,11 +192,12 @@ class DownloadManager:
             self._log(None, 'info', f'Checking {len(entries)} list(s) for new videos')
         return len(entries)
 
-    def recheck_all(self):
-        """Go over every finished list now. Returns how many were queued."""
+    def recheck_all(self, automatic=False):
+        """Go over every finished list now. Returns how many were queued. ``automatic``
+        leaves out lists that are only to be checked by hand."""
         with self._lock:
             return self._requeue([d for d in self.db.get_all_downloads()
-                                  if d['status'] in FINISHED and not d['skip']])
+                                  if d['status'] in FINISHED and not d['skip'] and (d['recheck'] or not automatic)])
 
     # ---- commands for one list ------------------------------------------------------
     def _get(self, download_id):

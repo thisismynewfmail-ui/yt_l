@@ -21,7 +21,8 @@ VERSION = '2099.01.01'
 FLAGS = {'--ignore-config', '--flat-playlist', '--dump-single-json', '--no-progress', '--progress', '--newline',
          '--no-quiet', '--force-overwrites', '--no-download-archive'}
 VALUES = {'--output', '--download-archive', '--cookies', '--proxy', '--color', '--encoding', '--progress-template',
-          '--print', '--sleep-interval', '--max-sleep-interval', '-f', '--playlist-items', '-o', '--limit-rate'}
+          '--print', '--sleep-interval', '--max-sleep-interval', '-f', '--playlist-items', '-o', '--limit-rate',
+          '--js-runtimes'}
 
 
 def say(line, to=sys.stdout):

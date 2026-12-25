@@ -260,7 +260,7 @@ export class Ammo {
     else if (stats.held) rest('Queue on hold. Press RELEASE to continue', 'warning');
     else if (!store.lists.length) rest('The queue is empty. Press ADD LIST to begin');
     else if (stats.failed) rest(`${plural(stats.failed, 'list')} failed. See the red cells`, 'error');
-    else if (stats.next_recheck_at) rest(`All lists are up to date. Next check in ${clock(stats.next_recheck_at - store.now())}`);
+    else if (stats.next_recheck_at) rest(`Nothing left to do. Next check in ${clock(stats.next_recheck_at - store.now())}`);
     else if (stats.rate_limited) rest('Waiting to try again');
     else rest('Standing by');
   }

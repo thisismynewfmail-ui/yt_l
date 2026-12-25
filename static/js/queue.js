@@ -67,6 +67,10 @@ export function describeNow(d, live = store.liveOf(d.id)) {
     case 'done': {
       const next = store.state.stats.next_recheck_at;
       const again = d.recheck && next && !store.state.stats.held ? `next check in ${clock(next - store.now())}` : '';
+      if (d.total && d.unavailable === d.total) {
+        const why = d.error ? `: ${d.error.replace(/^\[[^\]]+\] \S+: /, '')}` : '';
+        return { tag: 'Unavailable', tone: 'warn', text: d.total === 1 ? (why.slice(2) || 'This video can\'t be downloaded') : `None of the ${d.total} videos can be downloaded${why}`, dim: again };
+      }
       const troubles = [d.failed && `${d.failed} failed`, d.unavailable && `${d.unavailable} unavailable`].filter(Boolean).join(', ');
       const left = Math.max(0, d.total - d.done - d.failed - d.unavailable);  // filters, --max-downloads
       const notes = [troubles && `${troubles}; tried again at every check`, left && `${plural(left, 'video')} left out by the download settings`].filter(Boolean);
@@ -299,6 +303,7 @@ class Cell {
       now.left = '';
     }
     setText(p.tag, now.tag);
+    setAttr(p.tag, 'data-tone', now.tone || null);
     setText(p.text, now.text);
     setAttr(p.text, 'title', now.text);
     setText(p.dim, now.dim);

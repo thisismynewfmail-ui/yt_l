@@ -11,7 +11,8 @@ class FakeManager:
                        'scheduled_restart_minute': '30', **config}
         self.rechecks = 0
 
-    def recheck_all(self):
+    def recheck_all(self, automatic=False):
+        assert automatic, 'lists that are only checked by hand must be left out'
         self.rechecks += 1
 
 

@@ -42,6 +42,16 @@
   <div class="boot" id="boot"></div>
 
   <noscript><p style="position:fixed;inset:0;display:grid;place-items:center;background:#000;color:#35e3b4">This page needs JavaScript.</p></noscript>
+  <script>
+    // If the interface can't start, say what went wrong instead of staying black.
+    addEventListener('error', function (e) {
+      var boot = document.getElementById('boot'), script = e.target && e.target.tagName === 'SCRIPT';
+      if (!boot || !document.getElementById('hud').hasAttribute('inert') || (e.target !== window && !script)) return;
+      boot.innerHTML = '<h1>The interface could not start</h1><p></p><p>Press Ctrl+F5 to load the page again. '
+        + 'If that does not help, update your browser. Downloads continue in the meantime.</p>';
+      boot.children[1].textContent = script ? 'A part of ' + e.target.getAttribute('src') + ' did not load. The browser\u2019s console (F12) names it.' : e.message;
+    }, true);
+  </script>
   <script type="module" src="js/main.js"></script>
 </body>
 </html>

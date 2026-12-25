@@ -62,6 +62,11 @@ class SettingsTest(AppCase):
         self.assertEqual(config.save_config({'output_dir': f' "{new}" '}), {'output_dir': new})
         self.assertFalse(os.path.exists(new), 'created on first use, not before')
 
+    @unittest.skipUnless(os.name == 'nt', 'about Windows drives')
+    def test_a_bare_drive_letter_means_the_whole_drive(self):
+        self.assertEqual(config.save_config({'output_dir': 'c:'}), {'output_dir': 'c:\\'})
+        self.assertEqual(config.resolve_path('C:\\Videos\\'), 'C:\\Videos')
+
     @unittest.skipIf(os.name == 'nt', 'about settings that came from Windows')
     def test_windows_folder_on_another_system_falls_back(self):
         db.set_config('output_dir', 'C:\\Users\\me\\Videos')
@@ -101,6 +106,7 @@ class CookiesTest(AppCase):
         self.refused(self.write('b.txt', 'SID=1; HSID=2'), 'Not a cookies.txt file')
         self.refused(self.write('c.txt', ''), 'Not a cookies.txt file')
         self.refused(self.write('d.txt', '# Netscape HTTP Cookie File\n\n'), 'contains no cookies')
+        self.refused(self.write('e.txt', '\ufeff' + COOKIES), 'not "UTF-8 with BOM"')
 
     def test_blank_turns_cookies_off(self):
         config.save_config({'cookies_file': self.write(self.NAME, COOKIES)})
