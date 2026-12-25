@@ -83,13 +83,14 @@ class Job:
             args += ['--proxy', self.proxy]
         return args
 
-    def archive_file(self, entry, session_archive=None):
+    def archive_file(self, entry, session_archive=None, overwrite=True):
         """The archive yt-dlp should use, or None if there is to be none.
 
         With the archive switched off, ``session_archive`` (a throwaway file) still
         keeps existing files from being fetched twice without remembering anything.
+        ``overwrite=False``: overwriting everything was done by an earlier run.
         """
-        if has_option(self.tokens, '--no-download-archive', *OVERWRITE_OPTIONS):
+        if has_option(self.tokens, '--no-download-archive') or (overwrite and self.overwrites):
             return None
         own = option_value(self.tokens, '--download-archive')
         if own:

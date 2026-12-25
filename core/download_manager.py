@@ -13,10 +13,6 @@ from core.proxy_manager import ProxyManager
 
 RUNNING = ('extracting', 'downloading')
 FINISHED = ('completed', 'failed')
-# Settings that shape a run. Changing one restarts lists that are running, because
-# with long pauses between videos a run can otherwise go on for days unchanged.
-RUN_SETTINGS = ('args', 'download_dir', 'subfolder', 'archive')
-GLOBAL_RUN_SETTINGS = ('cookies_file', 'output_dir', 'filename_template', 'archive_enabled')
 
 
 class NotFound(LookupError):
@@ -60,11 +56,12 @@ class DownloadManager:
         self.proxies.stop()
 
     def update_config(self, cfg):
-        """Apply freshly saved settings."""
+        """Apply freshly saved settings. Lists they matter to start over if they are
+        running: with long pauses between videos, a run can otherwise go on for days."""
         with self._lock:
             before, self.config = self.config, cfg
             self.proxies.configure(cfg)
-            affects_all = any(before.get(k) != cfg.get(k) for k in GLOBAL_RUN_SETTINGS)
+            affects_all = any(before.get(k) != cfg.get(k) for k in config.GLOBAL_RUN_SETTINGS)
             new_defaults = before.get('default_args') != cfg.get('default_args')
             for download_id in list(self._workers):
                 if affects_all or (new_defaults and self._get(download_id)['args'] is None):
@@ -164,7 +161,7 @@ class DownloadManager:
     def _recheck_when_idle(self):
         """Once nothing is left to do, count down and go over every list again."""
         lists = [d for d in self.db.get_all_downloads() if not d['skip']]
-        candidates = [d for d in lists if d['status'] in FINISHED and d['recheck']]
+        candidates = [d for d in lists if d['status'] in FINISHED and d['recheck'] and _can_change(d)]
         busy = self._workers or any(d['status'] in ('queued', 'rate_limited', *RUNNING) for d in lists)
         if busy or not candidates or not config.is_true(self.config.get('auto_recheck')):
             self._idle_since = None
@@ -175,7 +172,7 @@ class DownloadManager:
             self._log(None, 'info', f'Nothing left to do. Checking all lists again in {_duration(delay)}')
             self.on_change()
         elif time.time() - self._idle_since >= delay:
-            self._requeue(candidates)
+            self._requeue(candidates, retry=False)
 
     @property
     def next_recheck_at(self):
@@ -184,9 +181,9 @@ class DownloadManager:
             return None
         return self._idle_since + int(self.config.get('restart_delay', 300))
 
-    def _requeue(self, entries):
+    def _requeue(self, entries, retry=True):
         for entry in entries:
-            self._queue_fresh(entry['id'], again=True)
+            self._queue_fresh(entry['id'], again=True, retry=retry)
         self._idle_since = None
         if entries:
             self._log(None, 'info', f'Checking {len(entries)} list(s) for new videos')
@@ -194,10 +191,10 @@ class DownloadManager:
 
     def recheck_all(self, automatic=False):
         """Go over every finished list now. Returns how many were queued. ``automatic``
-        leaves out lists that are only to be checked by hand."""
+        leaves out those that are only to be checked by hand or have nothing new to offer."""
         with self._lock:
-            return self._requeue([d for d in self.db.get_all_downloads()
-                                  if d['status'] in FINISHED and not d['skip'] and (d['recheck'] or not automatic)])
+            return self._requeue([d for d in self.db.get_all_downloads() if d['status'] in FINISHED and not d['skip']
+                                  and (not automatic or (d['recheck'] and _can_change(d)))])
 
     # ---- commands for one list ------------------------------------------------------
     def _get(self, download_id):
@@ -217,7 +214,7 @@ class DownloadManager:
         return download_id
 
     def update_settings(self, download_id, **fields):
-        """Change a list's settings."""
+        """Change a list's settings. A running list starts over with them."""
         with self._lock:
             entry = self._get(download_id)
             if 'url' in fields and fields['url'] != entry['url']:
@@ -228,7 +225,7 @@ class DownloadManager:
                               error_message=None, retry_at=None)
                 self.db.reset_progress_counters(download_id)
             self.db.update_download(download_id, **fields)
-            if download_id in self._workers and any(fields.get(k, entry[k]) != entry[k] for k in RUN_SETTINGS):
+            if download_id in self._workers and any(fields.get(k, entry[k]) != entry[k] for k in config.RUN_SETTINGS):
                 self._restart_worker(download_id)
         self._wake.set()
 
@@ -311,9 +308,12 @@ class DownloadManager:
             order.insert(min(max(int(target), 0), len(order)), download_id)
             self.db.reorder(order)
 
-    def _queue_fresh(self, download_id, again=False):
-        """Back into the queue with a clean slate. ``again`` counts it as another check."""
+    def _queue_fresh(self, download_id, again=False, retry=True):
+        """Back into the queue with a clean slate. ``again`` counts it as another check.
+        ``retry`` also tries the videos again that didn't work out a short while ago."""
         fields = dict(status='queued', retry_count=0, proxy_rotations=0, error_message=None, retry_at=None)
+        if retry:
+            fields['tried_with'] = None
         if again:
             fields['recheck_count'] = (self._get(download_id)['recheck_count'] or 0) + 1
         self.db.update_download(download_id, **fields)
@@ -396,6 +396,11 @@ class DownloadManager:
     def _emit(self, download_id, level, message, key=None, channel='queue'):
         if self.log_callback:
             self.log_callback(download_id, level, message, key=key, channel=channel)
+
+
+def _can_change(entry):
+    """Lists can get new videos at any time, but a single video that is downloaded is done."""
+    return entry['kind'] != 'video' or entry['v_done'] < entry['v_total']
 
 
 def _duration(seconds):

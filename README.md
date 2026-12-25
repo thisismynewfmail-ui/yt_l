@@ -40,10 +40,14 @@ remaining time inside.
 | **SKIP** | The list is passed over until you switch it back on. A running list stops at once. |
 | **Download settings** | The yt-dlp arguments of this list, filled in with the defaults. APPLY gives the list its own, DEFAULTS makes it follow the general ones again. |
 | **RUN NOW** | Goes first. The list that was running continues afterwards. |
-| **PAUSE / CHECK** | Stop a list, or look for new videos right away. |
+| **PAUSE / CHECK** | Stop a list, or look for new videos right away and try everything that is missing again. |
 | **FILES** | Every video with its state, size and errors. |
 | **CONFIG** | Address, name, folder, subfolder, archive, retries, automatic checks, and the exact command that is run. |
 | The number | Click it to show the list in the inventory, drag it to change the order. |
+
+When everything is finished, the app looks for new videos every five minutes; the interval is on the SETTINGS page. Such a
+check only reads the list. Videos that are gone, keep failing or are left out by the download settings are asked for again
+once a day, or right away when you press CHECK, change the download settings or update yt-dlp.
 
 Removing a list never deletes files. Add it again later and the videos already in its folder are recognised.
 

@@ -24,6 +24,7 @@ _ANSI = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
 _SLEEP = re.compile(r'^\[[^\]]+\] Sleeping ([\d.]+) seconds')
 _OPENING = re.compile(r'^\[[^\]]+\] Extracting URL: (\S+)$')
 _ITEM = re.compile(r'^\[download\] Downloading item (\d+) of (\d+)')
+_LIST_END = '[download] Finished downloading playlist: '
 _ARCHIVED = re.compile(r'^\[download\] (?:(\S+): )?.*has already been recorded in the archive')
 _ON_DISK = re.compile(r'^\[download\] .*has already been downloaded$')
 _ERROR = re.compile(r'^(?:ERROR: |(?:\S*yt[-_]dlp\S*|__main__\.py): error: )(.*)')
@@ -43,7 +44,7 @@ def parse_line(line):
     """Return ``(event, data)`` for one line of output.
 
     Events: opening, item, before, sleep, progress, processing, saved, archived,
-    on_disk, error, warning, text.
+    on_disk, list_end, error, warning, text.
     """
     if line.startswith('[MDL:'):
         tag, payload = line[5], line[7:]
@@ -65,6 +66,8 @@ def parse_line(line):
         return 'archived', m[1]
     if _ON_DISK.match(line):
         return 'on_disk', None
+    if line.startswith(_LIST_END):
+        return 'list_end', line
     if m := _ERROR.match(line):
         video = _ERROR_VIDEO.match(m[1])
         return 'error', {'message': m[1], 'video_id': video[1] if video else None}

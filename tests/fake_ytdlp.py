@@ -5,9 +5,10 @@ contains:
 
     {"https://site/list": {"title": "A list", "videos": [{"id": "a", "title": "First"}]}}
 
-A list may have "error" (it can't be read), "kind": "video" (it is a single video) or
-"raw" (printed as the listing, in place of what the videos would give). A video may have "error", "warning" or
-"pause" (seconds to really wait before it). Every call is recorded in "<file>.calls".
+A list may have "error" (it can't be read), "download_error" (it can't be read when downloading), "exit" (it ends
+with this code after the first video), "kind": "video" (it is a single video) or "raw" (printed as the listing, in
+place of what the videos would give). A video may have "error", "warning", "filtered" (left out by the settings),
+"live_status" or "pause" (seconds to really wait before it). Every call is recorded in "<file>.calls".
 """
 
 import json
@@ -22,7 +23,7 @@ FLAGS = {'--ignore-config', '--flat-playlist', '--dump-single-json', '--no-progr
          '--no-quiet', '--force-overwrites', '--no-download-archive'}
 VALUES = {'--output', '--download-archive', '--cookies', '--proxy', '--color', '--encoding', '--progress-template',
           '--print', '--sleep-interval', '--max-sleep-interval', '-f', '--playlist-items', '-o', '--limit-rate',
-          '--js-runtimes'}
+          '--js-runtimes', '--max-downloads', '--merge-output-format'}
 
 
 def say(line, to=sys.stdout):
@@ -45,6 +46,9 @@ def parse(argv):
             say(f'yt-dlp: error: no such option: {argv[i]}', sys.stderr)
             sys.exit(2)
         i += 1
+    if options.get('--merge-output-format', 'mp4') not in ('mp4', 'mkv'):
+        say(f'yt-dlp: error: invalid merge output format "{options["--merge-output-format"]}" given', sys.stderr)
+        sys.exit(2)
     if not urls:
         say('Usage: yt-dlp [OPTIONS] URL [URL...]\n', sys.stderr)
         say('yt-dlp: error: You must provide at least one URL.', sys.stderr)
@@ -67,7 +71,8 @@ def listing(playlist, url):
         return infos[0]
     return {'_type': 'playlist', 'id': url[-6:], 'title': playlist.get('title'), 'webpage_url': url,
             'entries': [{'_type': 'url', 'ie_key': 'Site', 'id': i['id'], 'title': i['title'],
-                         'url': i['webpage_url'], 'duration': i['duration']} for i in infos]}
+                         'url': i['webpage_url'], 'duration': i['duration'], 'live_status': v.get('live_status')}
+                        for i, v in zip(infos, playlist['videos'])]}
 
 
 def file_for(info, template):
@@ -84,7 +89,12 @@ def progress_line(info, progress):
 
 
 def download(playlist, options):
-    archive, code = options.get('--download-archive'), 0
+    archive, code, left = options.get('--download-archive'), 0, int(options.get('--max-downloads', -1))
+    if playlist.get('download_error'):
+        say(f'ERROR: [Site:list] {playlist["title"]}: {playlist["download_error"]}')
+        return 1
+    if playlist.get('kind') != 'video':
+        say(f'[download] Downloading playlist: {playlist.get("title")}')
     for number, video in enumerate(playlist['videos'], 1):
         info = video_info(video, number, playlist)
         say(f'[download] Downloading item {number} of {len(playlist["videos"])}')
@@ -98,6 +108,9 @@ def download(playlist, options):
         if video.get('error'):
             say(f'ERROR: [Site] {info["id"]}: {video["error"]}')
             code = 1
+            continue
+        if video.get('filtered'):
+            say(f'[download] {info["title"]} does not pass filter (!is_live), skipping ..')
             continue
         say(f'[MDL:B]{json.dumps(info)}')
         path = file_for(info, options.get('-o') or options['--output'])
@@ -119,6 +132,14 @@ def download(playlist, options):
         if archive:
             with open(archive, 'a', encoding='utf-8') as f:
                 f.write(f'site {info["id"]}\n')
+        if 'exit' in playlist:
+            return playlist['exit']
+        left -= 1
+        if left == 0:
+            say('[download] Maximum number of downloads reached, stopping due to --max-downloads')
+            return 101
+    if playlist.get('kind') != 'video':
+        say(f'[download] Finished downloading playlist: {playlist.get("title")}')
     return code
 
 

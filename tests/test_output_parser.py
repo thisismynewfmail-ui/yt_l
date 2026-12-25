@@ -14,6 +14,8 @@ class ParseLineTest(unittest.TestCase):
             ('[download] BaW_jenozKc: Some title has already been recorded in the archive',
              ('archived', 'BaW_jenozKc')),
             ('[download] C:\\Videos\\A title.f137.mp4 has already been downloaded', ('on_disk', None)),
+            ('[download] Finished downloading playlist: Mix',
+             ('list_end', '[download] Finished downloading playlist: Mix')),
             ('[Merger] Merging formats into "A title.mp4"', ('processing', 'Merger')),
             ('[EmbedThumbnail] mutagen: Adding thumbnail to "A title.mp4"', ('processing', 'EmbedThumbnail')),
             ('[FixupM3u8] Fixing MPEG-TS in MP4 container of "A title.mp4"', ('processing', 'FixupM3u8')),

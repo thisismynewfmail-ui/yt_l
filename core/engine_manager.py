@@ -274,6 +274,11 @@ class EngineManager:
         return tool.version if tool else None
 
     @property
+    def installed(self):
+        """Everything that is there, as a text that changes with every install and update."""
+        return ' '.join(f'{key}={tool.version}' for key, tool in self._tools.items() if tool)
+
+    @property
     def update_in_progress(self):
         thread = self._thread  # it clears itself when done
         return bool(thread and thread.is_alive())

@@ -1,7 +1,8 @@
 """Classifies yt-dlp errors and decides what a failed run does next."""
 
 import re
-from datetime import datetime, timedelta, timezone
+
+import config
 
 # Signals that mean the *IP or session* is being throttled/flagged. Matched
 # against a lower-cased message with typographic apostrophes flattened.
@@ -98,8 +99,7 @@ class ErrorHandler:
                 proxy_rotations=rotation, retry_count=0)
 
         attempt = (0 if progressed else entry.get('retry_count') or 0) + 1
-        limit = entry.get('max_retries')
-        limit = 3 if limit is None else limit
+        limit = config.max_retries(entry)
         if attempt > limit:
             return self._fail(download_id, message)
         blocked = kind in ('bot_check', 'rate_limit', 'proxy', 'network')
@@ -111,7 +111,6 @@ class ErrorHandler:
         self._log(download_id, 'error', f'Failed: {message}')
 
     def _cool_down(self, download_id, message, delay, note, **fields):
-        retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
         self.db.set_status(download_id, 'rate_limited', error_message=message,
-                           retry_at=retry_at.strftime('%Y-%m-%dT%H:%M:%SZ'), **fields)
+                           retry_at=self.db.now_iso(delay), **fields)
         self._log(download_id, 'warning', f'{message} -- trying again in {delay}s ({note})')

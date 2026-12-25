@@ -52,6 +52,17 @@ class UpgradeTest(AppCase):
         self.assertIsNone(second['last_download_at'])
         self.assertEqual(db.get_config('sleep_interval'), '10')
 
+    def test_videos_from_the_first_version_that_had_them_survive(self):
+        download = db.add_download('https://a')
+        db.sync_videos(download, [entry('a', 1)])
+        for column in ('listed_as', 'retry_count', 'retry_at'):
+            db.get_conn().execute(f'ALTER TABLE videos DROP COLUMN {column}')
+        db.init_db()
+        video, = db.get_videos(download)
+        self.assertEqual([video[k] for k in ('video_key', 'listed_as', 'retry_count', 'retry_at')], ['a', None, 0, None])
+        db.sync_videos(download, [entry('a', 1), entry('b', 2)])
+        self.assertEqual(len(db.get_videos(download)), 2)
+
 
 class VideosTest(AppCase):
     def setUp(self):
@@ -77,6 +88,25 @@ class VideosTest(AppCase):
         # It is back: known as downloaded at once.
         db.sync_videos(self.id, [entry('a', 1)])
         self.assertEqual((self.rows()['a']['listed'], self.rows()['a']['status']), (1, 'done'))
+
+    def test_a_scan_starts_over_with_what_did_not_work_unless_it_is_to_wait(self):
+        later, ago = db.now_iso(60), db.now_iso(-60)
+        db.sync_videos(self.id, [entry(k, 1, listed_as='is_live' if k == 'd' else None) for k in 'abcdef'])
+        rows = self.rows()
+        gone = {'status': 'unavailable', 'error': 'gone', 'retry_count': 5}
+        db.update_videos([(rows['a']['id'], {**gone, 'retry_at': later}), (rows['b']['id'], {**gone, 'retry_at': ago}),
+                          (rows['c']['id'], gone), (rows['d']['id'], {**gone, 'retry_at': later}),
+                          (rows['e']['id'], {**gone, 'retry_at': later}), (rows['f']['id'], {'retry_at': later})])
+        # The stream of 'd' is over and 'e' has been made private.
+        db.sync_videos(self.id, [*(entry(k, 1) for k in 'abcdf'),
+                                 entry('e', 6, status='unavailable', listed_as='gone')])
+        self.assertEqual({k: (v['status'], v['error'], v['retry_count'], v['retry_at']) for k, v in self.rows().items()},
+                         {'a': ('unavailable', 'gone', 5, later), 'b': ('pending', None, 5, None),
+                          'c': ('pending', None, 5, None), 'd': ('pending', None, 0, None),
+                          'e': ('unavailable', None, 0, None), 'f': ('pending', None, 0, later)})
+        db.forget_retries(self.id)
+        db.sync_videos(self.id, [entry('a', 1)])
+        self.assertEqual([self.rows()['a'][k] for k in ('status', 'error', 'retry_count')], ['pending', None, 0])
 
     def test_counters_come_from_the_videos(self):
         rows = self.rows()
