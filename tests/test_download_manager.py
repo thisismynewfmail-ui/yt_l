@@ -1,9 +1,10 @@
 """The queue: what runs when, and the commands behind the buttons."""
 import time
 import unittest
+from unittest import mock
 
 import config
-from core.download_manager import NotFound
+from core.download_manager import DownloadWorker, NotFound
 from models import db
 from tests.helpers import QueueCase, wait_for
 
@@ -180,6 +181,15 @@ class RecheckTest(QueueCase):
         self.settle(first)
         self.assertEqual(self.describe(first)['recheck_count'], 1)
 
+    def test_the_daily_check_leaves_out_lists_checked_by_hand_only(self):
+        self.site(OTHER, title='Other', videos=['x Extra'])
+        first, second = self.finish(self.LIST, OTHER)
+        db.update_download(second, recheck=0)
+        self.assertEqual(self.manager.recheck_all(automatic=True), 1)
+        self.assertEqual((self.status(first), self.status(second)), ('queued', 'completed'))
+        self.assertEqual(self.manager.recheck_all(), 1)
+        self.assertEqual(self.status(second), 'queued')
+
     def test_no_countdown_when_switched_off_or_while_something_is_left(self):
         self.finish(self.LIST)
         db.set_config('auto_recheck', 'false')
@@ -219,6 +229,13 @@ class RestartTest(QueueCase):
         self.manager._recover_interrupted()
         self.assertEqual([self.status(i) for i in (*ids.values(), old_timer, cooling)],
                          ['queued', 'queued', 'paused', 'completed', 'failed', 'queued', 'rate_limited'])
+
+    def test_a_run_that_breaks_off_without_an_outcome_does_not_stay_running(self):
+        entry = self.add()
+        with mock.patch.object(DownloadWorker, 'run', lambda worker: None):
+            self.assertIn('unexpectedly', self.settle(entry)['error'])
+        self.manager.run_now(entry)
+        self.settle(entry, 'completed')
 
     def test_cool_downs_end(self):
         entry = self.add()

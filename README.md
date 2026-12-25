@@ -95,8 +95,9 @@ allow it. **OFF** never uses a proxy, **ALWAYS** always does.
 - Keys: `N` add, `1`-`5` pages, `H` hold the queue, `C` check all, `U` update, `M` map, `/` find, `[` `]` inventory pages,
   `?` help, `Esc` close.
 - Lists, settings and the log are kept in `data/app.db`.
-- Environment variables: `PORT` (8080), `HOST` (127.0.0.1; 0.0.0.0 opens the app to your network), `MDL_ALLOWED_HOSTS` (extra
-  host names, comma separated), `MDL_BIN_DIR` (where the programs are), `YTDLP_DB_PATH` (the database).
+- Environment variables: `PORT` (8080), `HOST` (this computer only; 0.0.0.0 opens the app to your network),
+  `MDL_ALLOWED_HOSTS` (extra host names, comma separated), `MDL_BIN_DIR` (where the programs are), `YTDLP_DB_PATH` (the
+  database). In PowerShell, `$env:PORT = 8081` before `python app.py` changes the port.
 
 ## For developers
 

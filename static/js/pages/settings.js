@@ -47,7 +47,7 @@ const PAGE = `
     ${number('max_concurrent', 'Lists at the same time', 'More than one makes blocks by the site more likely', 1, 10)}
     ${lever('auto_recheck', 'Check for new videos', 'Go over all lists again when everything is finished')}
     ${number('restart_delay', 'Minutes until the next check', 'Counted from the moment the queue is finished', 1, 10080)}
-    ${lever('scheduled_restart_enabled', 'Daily check', 'Also check every finished list at a fixed time')}
+    ${lever('scheduled_restart_enabled', 'Daily check', 'Also check the finished lists at a fixed time')}
     <div class="setting" data-part="dailyRow"><div><label for="daily-time">Time of the daily check</label></div><input class="field short" id="daily-time" type="time" data-part="daily"></div>
   </fieldset>
 

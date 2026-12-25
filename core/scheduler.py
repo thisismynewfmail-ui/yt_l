@@ -32,5 +32,5 @@ class DownloadScheduler:
         if self._last_fired == now.date():
             return False
         self._last_fired = now.date()
-        self._manager.recheck_all()
+        self._manager.recheck_all(automatic=True)
         return True

@@ -2,17 +2,21 @@
 
 Run ``python app.py`` and open http://localhost:8080. Environment variables:
   PORT               port to listen on (default 8080)
-  HOST               address to listen on (default 127.0.0.1, this computer only;
-                     0.0.0.0 makes the app reachable from your network)
+  HOST               address to listen on (default: this computer only; 0.0.0.0 makes
+                     the app reachable from your network)
   MDL_ALLOWED_HOSTS  extra host names, comma separated, if you use a custom one
 """
 
 import logging
 import os
+import shutil
 import signal
+import socket
 import sys
+import threading
 
 from flask import Flask, abort, send_file
+from werkzeug.serving import make_server
 from werkzeug.utils import safe_join
 
 import config
@@ -40,10 +44,12 @@ def create_app(start=True):
         broadcaster.log(row['download_id'], row['level'], strip_ansi(row['message']),
                         timestamp=row['created_at'])
 
+    console = Console()
+
     def log(download_id, level, message, key=None, channel='queue'):
         broadcaster.log(download_id, level, message, key=key, channel=channel)
-        if key is None and (channel == 'engine' or level in ('warning', 'error')):
-            _print(message)
+        if channel == 'engine' or level in ('warning', 'error'):
+            console.show(message, progress=key is not None)
 
     manager = DownloadManager(db, config.load_config(), log_callback=log)
     api = create_api(manager, db, broadcaster)
@@ -77,26 +83,78 @@ def create_app(start=True):
     return app
 
 
-def _print(message):
-    try:
-        print(message, flush=True)
-    except UnicodeEncodeError:  # consoles limited to a legacy code page
-        print(message.encode('ascii', 'replace').decode(), flush=True)
+class Console:
+    """The terminal the app was started from. Progress lines update in place."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._unfinished = False  # the cursor is still on a progress line
+
+    def show(self, message, progress=False):
+        if not sys.stdout or (progress and not sys.stdout.isatty()):
+            return
+        with self._lock:
+            if progress:
+                width = shutil.get_terminal_size().columns - 1
+                text = '\r' + message[:width].ljust(width)
+            else:
+                text = ('\n' if self._unfinished else '') + message + '\n'
+            self._unfinished = progress
+            try:
+                print(text, end='', flush=True)
+            except UnicodeEncodeError:  # consoles limited to a legacy code page
+                print(text.encode('ascii', 'replace').decode(), end='', flush=True)
+            except OSError:  # the terminal was closed
+                pass
+
+
+def claim_port(host, port):
+    """Open the address(es) to listen on; raises OSError if that isn't possible.
+
+    By default these are both meanings of "localhost". Browsers try the IPv6 one first,
+    and Windows takes its time to refuse, which would delay everything on the page.
+    """
+    sockets = []
+    for name in [host] if host else ['127.0.0.1', '::1']:
+        try:
+            # Unlike most servers, this does not share the port on Windows.
+            sockets.append(socket.create_server(
+                (name, port), family=socket.AF_INET6 if ':' in name else socket.AF_INET, backlog=128,
+                dualstack_ipv6=name == '::' and socket.has_dualstack_ipv6()))
+        except OSError:
+            if not sockets:
+                raise
+    return sockets
 
 
 def main():
-    app = create_app()
-    host = os.environ.get('HOST', '127.0.0.1')
-    port = int(os.environ.get('PORT', 8080))
-    logging.getLogger('werkzeug').setLevel(logging.WARNING)
-    print(f'{config.APP_NAME} {config.APP_VERSION} is running. Open http://localhost:{port} in your browser.\n'
-          f'Press Ctrl+C to stop.', flush=True)
-    # Turn a polite kill into a normal exit, so downloads are stopped cleanly too.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    host, port = os.environ.get('HOST', ''), int(os.environ.get('PORT', 8080))
+    # Before anything else: if the port is taken, this may be a second copy of the app,
+    # and two must never work on the same queue.
     try:
-        app.run(host=host, port=port, debug=False, threaded=True)
-    except KeyboardInterrupt:
-        pass
+        sockets = claim_port(host, port)
+    except OSError as e:
+        reason = str(e.strerror or e).partition(' (while attempting')[0]
+        sys.exit(f'Port {port} can\'t be used: {reason}\n'
+                 f'If {config.APP_NAME} is already running, open http://localhost:{port} in your browser. '
+                 f'Otherwise choose another port with the PORT variable.')
+    app = create_app()
+    servers = [make_server(s.getsockname()[0], port, app, threaded=True, fd=s.fileno()) for s in sockets]
+    logging.getLogger('werkzeug').setLevel(logging.WARNING)
+    # With only one address open, "localhost" could lead to another program.
+    name = 'localhost' if host in ('0.0.0.0', '::') or len(servers) == 2 else host or '127.0.0.1'
+    print(f'{config.APP_NAME} {config.APP_VERSION} is running. '
+          f'Open http://{f"[{name}]" if ":" in name else name}:{port} in your browser.\n'
+          f'Press Ctrl+C to stop.', flush=True)
+    # A closed terminal or a polite kill ends the app normally, so downloads are stopped too.
+    for signal_name in ('SIGTERM', 'SIGHUP', 'SIGBREAK'):
+        number = getattr(signal, signal_name, None)
+        if number and signal.getsignal(number) != signal.SIG_IGN:  # as nohup asks for
+            signal.signal(number, lambda *_: sys.exit(0))
+    for server in servers[1:]:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        servers[0].serve_forever()
     finally:
         app.manager.shutdown()
 

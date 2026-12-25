@@ -98,6 +98,7 @@ class UpdateTest(AppCase):
             patch.start()
             self.addCleanup(patch.stop)
         self.lines = []
+        self.cancel_at = ()
         self.engine = E.EngineManager('Media Downloader', '3.0.0', log=self._log)
 
     def _log(self, download_id, level, message, key=None, channel=None):
@@ -105,6 +106,8 @@ class UpdateTest(AppCase):
         if key and self.lines and self.lines[-1][0] == key:
             self.lines.pop()  # a progress line replaces the one before, as on screen
         self.lines.append((key, message))
+        if message.endswith(self.cancel_at):
+            self.engine.cancel_update()
 
     def install(self, name, version):
         path = os.path.join(self.bin, name)
@@ -188,6 +191,13 @@ class UpdateTest(AppCase):
         self.engine.join_update(15)
         self.assertEqual(self.lines[-2][1], '[media-downloader] Update Cancelled')
         self.assertEqual((os.listdir(self.bin), self.engine.status()['updating']), ([], False))
+
+    def test_cancelling_before_the_next_program(self):
+        self.install('yt-dlp', '2026.12.12')
+        self.cancel_at = 'Checking installed version of yt-dlp'
+        lines = self.update('yt-dlp', 'deno')
+        self.assertEqual(lines[-2], '[media-downloader] Update Cancelled')
+        self.assertFalse([line for line in lines if 'deno' in line])
 
     def test_systems_without_a_published_build(self):
         with mock.patch.dict(self.engine.__dict__, _platform=('freebsd', 'x64')):

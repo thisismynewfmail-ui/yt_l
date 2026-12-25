@@ -9,7 +9,7 @@ from core.ytdlp_args import ArgumentError, check_args, has_option, normalize_arg
 from models import db
 
 APP_NAME = 'Media Downloader'
-APP_VERSION = '3.0.1'
+APP_VERSION = '3.0.2'
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 DEFAULT_ARGS = (
@@ -135,6 +135,8 @@ def _clean_setting(key, value):
 def resolve_path(path):
     """Absolute form of a path typed by the user; relative ones start at the app folder."""
     path = os.path.expandvars(os.path.expanduser(str(path).strip().strip('"')))
+    if re.fullmatch(r'[A-Za-z]:', path):
+        path += os.sep  # Windows would take "D:" for the folder it was last in on that drive
     return os.path.normpath(os.path.join(BASE_DIR, path))
 
 
@@ -171,6 +173,9 @@ def check_cookies_file(path):
             lines = f.read().splitlines()
     except (OSError, UnicodeDecodeError) as e:
         raise SettingError(field, f'Could not read {full}: {e}') from None
+    if lines and lines[0].startswith('\ufeff'):
+        raise SettingError(field, 'yt-dlp can\'t read this file because it starts with a byte order mark. '
+                                  'Save it again with the encoding "UTF-8", not "UTF-8 with BOM".')
     if lines and lines[0].lstrip()[:1] in ('[', '{'):
         raise SettingError(field, 'This is a JSON export. yt-dlp needs the Netscape cookies.txt format.')
     if not lines or not re.match(r'#( Netscape)? HTTP Cookie File', lines[0]):
