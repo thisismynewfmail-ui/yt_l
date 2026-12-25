@@ -13,3 +13,10 @@ data/good_proxies.json
 .venv/
 venv/
 env/
+
+# Programs the app installs for itself, and scratch files of running lists
+bin/
+data/session-*.txt
+
+# Sign-in cookies must never be committed
+*cookies*.txt

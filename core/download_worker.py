@@ -1,456 +1,409 @@
-import glob
+"""Processes one list: scans it, then downloads whatever is missing."""
+
 import os
-import sys
 import threading
+import time
 
-from core import local_library
+import config
+from core import playlist_scan
+from core.error_handler import classify, clean_message
+from core.output_parser import parse_line, strip_ansi
+from core.proxy_manager import mask_proxy
+from core.ytdlp_job import Job, RunFailed, Stopped, list_failure_kind, remove_file
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(__file__)), 'yt-dlp-mastercode'))
-
-# Substrings yt-dlp prints (via the logger) when it skips a video because it is
-# already recorded in the download archive.
-ARCHIVE_SKIP_SIGNALS = (
-    'has already been recorded in the archive',
-    'has already been downloaded',
-)
-
-
-class BlockingError(Exception):
-    """Raised to abort a run when a blocking error (YouTube bot-check /
-    rate-limit / network failure) is seen, so we stop churning through the
-    rest of the playlist on a flagged IP and retry on a fresh proxy instead."""
-
-
-class LogAdapter:
-    """Bridges yt-dlp's logger into our DB/SSE log, watches for archive-skip
-    notices (to count re-checked videos), and forwards yt-dlp ERROR lines to
-    the worker so blocking errors swallowed by ``ignoreerrors`` can still be
-    detected and acted on."""
-
-    def __init__(self, db, download_id, log_callback=None,
-                 on_archive_skip=None, on_error=None):
-        self.db = db
-        self.download_id = download_id
-        self.log_callback = log_callback
-        self.on_archive_skip = on_archive_skip
-        self.on_error = on_error
-
-    def debug(self, msg):
-        if any(sig in msg for sig in ARCHIVE_SKIP_SIGNALS):
-            if self.on_archive_skip:
-                self.on_archive_skip(msg)
-        if msg.startswith('[download]'):
-            self._log('debug', msg)
-
-    def warning(self, msg):
-        self._log('warning', msg)
-
-    def error(self, msg):
-        self._log('error', msg)
-        if self.on_error:
-            # May raise BlockingError to abort the run early.
-            self.on_error(msg)
-
-    def _log(self, level, msg):
-        self.db.add_log(self.download_id, level, msg)
-        if self.log_callback:
-            self.log_callback(self.download_id, level, msg)
+DATA_DIR = os.path.join(config.BASE_DIR, 'data')
+# Different videos failing to connect in a row before the connection is blamed.
+MAX_NETWORK_FAILURES = 3
+# Nested lists (e.g. a channel's playlists page) followed per scan.
+MAX_SUBLISTS = 100
+# Errors that no other video would get past either.
+BLOCKING = ('bot_check', 'rate_limit', 'proxy')
 
 
 class DownloadWorker(threading.Thread):
-    def __init__(self, entry, config, engine_manager, error_handler, db,
-                 proxy_manager=None, log_callback=None):
-        super().__init__(daemon=True)
-        self.entry = entry
-        self.download_id = entry['id']
-        self.config = config
-        self.engine_manager = engine_manager
-        self.error_handler = error_handler
-        self.proxy_manager = proxy_manager
+    """One pass over one list.
+
+    Whoever calls ``stop()`` owns the list's status from then on; the worker only
+    writes a status when it reached an outcome by itself.
+    """
+
+    def __init__(self, download_id, cfg, engine, proxies, errors, db, log):
+        super().__init__(daemon=True, name=f'list-{download_id}')
+        self.download_id = download_id
+        self.cfg = cfg
+        self.engine = engine
+        self.proxies = proxies
+        self.errors = errors
         self.db = db
-        self.log_callback = log_callback
+        self._log_callback = log
+        # What is happening this second; replaced, never modified, so it can be
+        # read from other threads.
+        self.live = {'stage': 'scanning', 'started_at': time.time()}
         self._stop_event = threading.Event()
-        self._pause_event = threading.Event()
-        self._pause_event.set()
-        self._active_proxy = None
-        # Track which videos we've already tallied so multi-file downloads
-        # (separate video+audio) don't double-count a single video.
-        self._counted_done = set()
-        self._counted_failed = set()
-        # Videos skipped this run because a file with that title already exists
-        # on disk (title-based "already downloaded" detection). Tracked so a
-        # video isn't counted twice if the filter fires for both the flat and
-        # the full extraction pass.
-        self._counted_title_skips = set()
-        # Set when a blocking error (bot-check / rate-limit / network) is seen
-        # so we abort and retry on a fresh proxy instead of skipping the video.
-        self._blocking_error = None
-        self._abort_raised = False
+        self._job = None
+        self._saved = 0
 
+    # ---- control -------------------------------------------------------------
     def stop(self):
+        """End the run now, even in the middle of a pause between videos."""
         self._stop_event.set()
-        self._pause_event.set()
+        if self._job:
+            self._job.stop()
 
-    def pause(self):
-        self._pause_event.clear()
-
-    def resume(self):
-        self._pause_event.set()
-
-    def _current_proxy(self):
-        if self.proxy_manager is None:
-            return None
-        try:
-            return self.proxy_manager.get_proxy()
-        except Exception:
-            return None
+    @property
+    def stopping(self):
+        return self._stop_event.is_set()
 
     def run(self):
         try:
-            self.db.set_status(self.download_id, 'extracting')
-            self._log('info', f'Starting download: {self.entry["url"]}')
+            self._run()
+        except Stopped:
+            pass
+        except RunFailed as e:
+            self._handle_failure(str(e), e.kind)
+        except Exception as e:  # a bug or a disk problem: show it, don't lose the list
+            self._handle_failure(f'{type(e).__name__}: {e}', 'other')
 
-            self._pre_fetch_metadata()
+    # ---- the pass --------------------------------------------------------------
+    def _run(self):
+        entry = self._entry()
+        self._job = Job(config.effective_args(entry, self.cfg), self.cfg, self.engine, self._log,
+                        proxy=self.proxies.get_proxy())
+        if self.stopping:
+            raise Stopped
+        self._log('info', f'Checking {entry["url"]}')
+        if self._job.proxy:
+            self._log('info', f'Using proxy {mask_proxy(self._job.proxy)}')
 
-            entry = self.db.get_download(self.download_id)
-            # Item may have been removed, paused, or already finished while we
-            # were extracting metadata.
-            if not entry or entry['status'] in ('paused', 'completed'):
-                return
-            if self._stop_event.is_set():
-                return
-
-            self.db.set_status(self.download_id, 'downloading')
-            self._download()
-
-        except Exception as e:
-            self._log('error', f'Worker error: {e}')
-            self.db.set_status(self.download_id, 'failed', error_message=str(e))
-
-    def _pre_fetch_metadata(self):
+        session_archive = os.path.join(DATA_DIR, f'session-{self.download_id}.txt')
+        remove_file(session_archive)
         try:
-            opts = {
-                'quiet': True,
-                'no_color': True,
-                'no_warnings': True,
-                'extract_flat': 'in_playlist',
-                'ignoreerrors': True,
-            }
-            proxy = self._current_proxy()
-            if proxy:
-                opts['proxy'] = proxy
+            entry = self._scan(entry)
+            self._archive = self._job.archive_file(entry, session_archive)
+            self._match_existing(entry)
+            if self._pending() or self._job.overwrites:
+                self._set_status('downloading')
+                self._download(self._entry())
+        finally:
+            remove_file(session_archive)
+        self._finish()
 
-            self.engine_manager.register_worker()
-            try:
-                ydl = self.engine_manager.create_engine(opts)
-                info = ydl.extract_info(self.entry['url'], download=False)
-
-                if info:
-                    title = info.get('title', 'Unknown')
-                    entries = info.get('entries', [])
-                    total = info.get('playlist_count') or len(entries) or 1
-
-                    self.db.update_download(
-                        self.download_id,
-                        title=title,
-                        total_videos=total
-                    )
-                    self._log('info', f'Found: {title} ({total} videos)')
-                    self._report_already_downloaded(title, entries, total)
-            finally:
-                self.engine_manager.unregister_worker()
-
-        except Exception as e:
-            self._log('warning', f'Could not pre-fetch metadata: {e}')
-            self.db.update_download(self.download_id, title='Unknown')
-
-    def _download(self):
-        from config import get_ydl_opts
-
+    def _entry(self):
         entry = self.db.get_download(self.download_id)
-        proxy = self._current_proxy()
-        self._active_proxy = proxy
-        self._blocking_error = None
-        self._abort_raised = False
+        if not entry or self.stopping:
+            raise Stopped
+        return entry
 
-        # Start this pass's per-item tallies from zero. Each run re-processes the
-        # playlist from the top, so without this an automatic retry (after a
-        # bot-check / proxy switch) would ADD a second pass's archive-skips and
-        # downloads on top of the aborted attempt -- inflating the counts and
-        # making skipped videos look downloaded. retry_count / proxy_rotations
-        # are deliberately NOT reset here (they bound the cross-run retry loop).
-        self.db.reset_progress_counters(self.download_id)
-        self._counted_done.clear()
-        self._counted_failed.clear()
-        self._counted_title_skips.clear()
+    def _pending(self):
+        return [v for v in self.db.get_videos(self.download_id)
+                if v['listed'] and v['status'] in ('pending', 'failed')]
 
-        if proxy:
-            self._log('info', f'Routing download through proxy: {proxy}')
+    # ---- step 1: what is in the list ---------------------------------------------
+    def _scan(self, entry):
+        self._set_live(stage='scanning')
+        scan = playlist_scan.parse(self._job.fetch_listing(entry['url']))
+        if scan.sublists:
+            self._scan_sublists(scan)
 
-        opts = get_ydl_opts(entry, self.config, proxy=proxy)
-        opts['progress_hooks'] = [self._on_progress]
-        # Skip videos already present on disk, matched by title. This lets a
-        # re-added playlist pick up where it left off even if the ID archive
-        # (.archive.txt) was lost or disabled -- detection is by title.
-        opts['match_filter'] = self._make_already_downloaded_filter(entry)
-        opts['logger'] = LogAdapter(self.db, self.download_id, self.log_callback,
-                                    on_archive_skip=self._on_archive_skip,
-                                    on_error=self._on_engine_error)
+        if scan.entries:
+            self.db.sync_videos(self.download_id, scan.entries)
+        elif any(v['listed'] for v in self.db.get_videos(self.download_id)):
+            # Never let an empty answer wipe what we know about the list.
+            self._log('warning', 'The site returned an empty list; keeping the previous contents')
+        else:
+            self.db.update_download(self.download_id, title=scan.title, kind=scan.kind)
+            raise RunFailed('The list is empty, or none of its videos are visible.', 'fatal')
+        self.db.update_download(self.download_id, title=scan.title or entry['title'], kind=scan.kind)
+        self.db.refresh_counts(self.download_id)
+        return self._entry()
 
-        try:
-            self.engine_manager.register_worker()
+    def _scan_sublists(self, scan):
+        chosen = scan.sublists[:MAX_SUBLISTS]
+        if len(scan.sublists) > MAX_SUBLISTS:
+            self._log('warning', f'{len(scan.sublists)} lists inside this one; '
+                                 f'only the first {MAX_SUBLISTS} are counted')
+        found = []
+        for n, url in enumerate(chosen, 1):
+            self._set_live(stage='scanning', item=n, items=len(chosen))
             try:
-                ydl = self.engine_manager.create_engine(opts)
-                ydl.download([self.entry['url']])
-            finally:
-                self.engine_manager.unregister_worker()
+                found.append(playlist_scan.parse(self._job.fetch_listing(url)))
+            except RunFailed as e:
+                if e.kind in BLOCKING:
+                    raise
+                self._log('warning', f'Could not read {url}: {e}')
+        playlist_scan.merge(scan, found)
 
-            # ignoreerrors lets a playlist "finish" even though a video hit a
-            # blocking error (e.g. YouTube's bot-check) that was logged and
-            # skipped. Do NOT mark the item completed in that case -- switch
-            # proxy and retry so the skipped video is actually re-attempted.
-            if self._blocking_error:
-                self._handle_failure(entry, self._blocking_error)
-                return
+    # ---- step 2: what do we have already --------------------------------------------
+    def _match_existing(self, entry):
+        """Mark videos we already have, by yt-dlp's archive and by title on disk."""
+        videos = [v for v in self.db.get_videos(self.download_id) if v['listed']]
+        archived_ids = playlist_scan.read_archive(self._archive) if self._archive else set()
+        unknown_folder = config.overrides_output(entry, self.cfg)
+        folders = {}
 
-            if proxy and self.proxy_manager:
-                self.proxy_manager.report_success(proxy)
-
-            self.db.set_status(self.download_id, 'completed', current_video=None,
-                               current_speed=None, current_eta=None)
-            self._log('info', 'Download completed successfully')
-
-        except BlockingError as e:
-            # Early-aborted on the first blocking error -- retry on a new proxy.
-            self._handle_failure(entry, self._blocking_error or str(e))
-        except Exception as e:
-            error_msg = str(e)
-            # A pause/hotswap or user-cancel is a controlled interruption.
-            if 'hotswap' in error_msg or self._stop_event.is_set():
-                return
-            self._handle_failure(entry, self._blocking_error or error_msg)
-
-    def _handle_failure(self, entry, msg):
-        """Route a failed run: switch proxy on blocking errors, then ask the
-        error handler whether to retry (and how soon) or give up."""
-        etype = self.error_handler.detect_error_type(msg)
-        proxy_switched = False
-        if self.proxy_manager is not None and etype in ('rate_limit', 'network_error'):
-            # A YouTube bot-check (flagged IP) or a broken/unreachable proxy is
-            # worthless going forward -- mark it bad outright and rotate off it.
-            hard = self._is_bot_check(msg) or self._is_proxy_error(msg)
-            new_proxy = self.proxy_manager.trigger(
-                self._short_reason(msg), failed_proxy=self._active_proxy, hard=hard)
-            proxy_switched = new_proxy is not None
-
-        # If videos were downloaded this run AND the archive is on (so a retry
-        # resumes instead of re-downloading), the connection is making progress
-        # -- keep retrying with fresh proxies rather than burning the retry
-        # budget on a long playlist.
-        archive_on = str(self.config.get('archive_enabled', 'true')) == 'true'
-        progressed = archive_on and len(self._counted_done) > 0
-        result = self.error_handler.handle_error(
-            self.download_id, msg, entry,
-            proxy_switched=proxy_switched, progressed=progressed)
-        if result == 'failed':
-            self._cleanup_part_files()
-        return result
-
-    @staticmethod
-    def _is_bot_check(msg):
-        low = str(msg).lower()
-        return ('not a bot' in low or 'sign in to confirm' in low
-                or 'unusual traffic' in low or 'automated queries' in low
-                or 'captcha' in low or 'verify you' in low)
-
-    @staticmethod
-    def _is_proxy_error(msg):
-        low = str(msg).lower()
-        return ('unable to connect to proxy' in low or 'cannot connect to proxy' in low
-                or 'wrong_version_number' in low or 'your proxy appears' in low
-                or 'tunnel connection failed' in low or 'proxyerror' in low)
-
-    @staticmethod
-    def _short_reason(msg):
-        low = str(msg).lower()
-        if ('not a bot' in low or 'sign in to confirm' in low
-                or 'unusual traffic' in low or 'captcha' in low
-                or 'automated queries' in low or 'verify you' in low):
-            return 'youtube bot-check'
-        if ('proxy' in low or 'wrong_version_number' in low):
-            return 'broken proxy connection'
-        if 'http error 429' in low or 'too many requests' in low:
-            return 'rate limit (429)'
-        return 'network/blocking error'
-
-    def _on_engine_error(self, msg):
-        """Called for every yt-dlp ERROR line (even ones ignoreerrors swallows).
-
-        Records the first blocking error and aborts the run early so we don't
-        keep hammering a flagged IP for the rest of the playlist."""
-        etype = self.error_handler.detect_error_type(msg)
-        if etype in ('rate_limit', 'network_error'):
-            if self._blocking_error is None:
-                self._blocking_error = msg
-            if not self._abort_raised:
-                self._abort_raised = True
-                raise BlockingError(msg)
-
-    def _on_archive_skip(self, msg):
-        self.db.increment_download(self.download_id, archived_videos=1)
-
-    def _report_already_downloaded(self, playlist_title, entries, total):
-        """Log how many of the playlist's videos are already on disk by title.
-
-        Purely informational (the actual skipping happens via the match_filter
-        during the download). Lets the user see, up front, that a re-added
-        playlist recognised its existing files instead of starting from zero.
-        """
-        try:
-            from config import get_media_dir
-            entry = {
-                'download_dir': self.entry.get('download_dir'),
-                'url': self.entry.get('url'),
-                'total_videos': total,
-                'title': playlist_title,
-            }
-            media_dir = get_media_dir(entry, self.config, playlist_title=playlist_title)
-            present = local_library.scan_titles(media_dir)
-            if not present:
-                return
-            titles = [e.get('title') for e in (entries or []) if isinstance(e, dict)]
-            # A single video item has no flat entries; check the item title.
-            if not titles and playlist_title:
-                titles = [playlist_title]
-            already = sum(1 for t in titles if local_library.is_downloaded(t, present))
-            if already:
-                self._log('info',
-                          f'{already} of {total} video(s) already downloaded '
-                          f'(detected by title); they will be skipped.')
-        except Exception:
-            pass
-
-    def _make_already_downloaded_filter(self, entry):
-        """Build a yt-dlp ``match_filter`` that skips videos already on disk,
-        matched by title, and counts them as archived/skipped.
-
-        Each playlist folder is scanned once and cached, so the filter stays
-        cheap even for long playlists.
-        """
-        from config import get_media_dir
-        dir_cache = {}
-
-        def _filter(info_dict, *args, **kwargs):
-            try:
-                if not isinstance(info_dict, dict):
-                    return None
-                # Only filter individual videos, never the playlist container.
-                if info_dict.get('_type') == 'playlist':
-                    return None
-                title = info_dict.get('title')
-                if not title:
-                    return None
-                media_dir = get_media_dir(
-                    entry, self.config,
-                    playlist_title=info_dict.get('playlist_title') or entry.get('title'))
-                present = dir_cache.get(media_dir)
-                if present is None:
-                    present = local_library.scan_titles(media_dir)
-                    dir_cache[media_dir] = present
-                if local_library.is_downloaded(title, present):
-                    self._on_title_skip(info_dict)
-                    return f'already on disk (matched by title): {title}'
-            except Exception:
+        def folder_of(video):
+            if unknown_folder:
                 return None
-            return None
+            title = video['folder']
+            if title not in folders:
+                folders[title] = config.get_media_dir(entry, self.cfg, playlist_title=title)
+            return folders[title]
 
-        return _filter
+        found, unrecorded, updates = set(), [], []
+        for video, path, by_title in playlist_scan.find_existing(videos, archived_ids, folder_of):
+            found.add(video['id'])
+            values = {} if video['status'] == 'done' else {'status': 'done', 'error': None}
+            if path and path != video['filepath']:
+                values.update(filepath=path, filesize=_size(path))
+            if values:
+                updates.append((video['id'], values))
+            if by_title:
+                unrecorded.append(video)
+        for video in videos:
+            if video['status'] == 'done' and video['id'] not in found:
+                if video['filepath'] and os.path.isfile(video['filepath']):
+                    unrecorded.append(video)
+                else:
+                    updates.append((video['id'], {'status': 'pending', 'filepath': None, 'filesize': None}))
+        self.db.update_videos(updates)
 
-    def _on_title_skip(self, info_dict):
-        """Count a video skipped because its title already exists on disk."""
-        key = info_dict.get('id') or info_dict.get('title')
-        if key in self._counted_title_skips:
+        # Tell yt-dlp about files it has no record of, so it skips them too.
+        ids = [i for i in map(playlist_scan.archive_id, unrecorded) if i and i not in archived_ids]
+        if ids and self._archive:
+            os.makedirs(os.path.dirname(self._archive), exist_ok=True)
+            playlist_scan.append_archive(self._archive, ids)
+            self._log('info', f'{len(ids)} video(s) recognised by title in the download folder')
+
+        self.db.refresh_counts(self.download_id)
+        entry = self._entry()
+        self._log('info', f'Found "{entry["title"]}": {entry["total_videos"]} video(s), '
+                          f'{_have(entry)} already downloaded, {len(self._pending())} to get')
+
+    # ---- step 3: download what is missing ----------------------------------------------
+    def _download(self, entry):
+        self._videos = {v['video_key']: v for v in self.db.get_videos(self.download_id)}
+        self._by_url = {v['url']: v for v in self._videos.values() if v['url']}
+        self._current = None         # row of the video being worked on
+        self._on_disk = False        # yt-dlp found its file already there
+        self._failure = None         # RunFailed to raise once the process has ended
+        self._last_error = None
+        self._network_failures = 0
+        self._last_progress = 0.0
+        os.makedirs(config.base_dir(entry, self.cfg), exist_ok=True)
+        self._set_live(stage='starting')
+
+        code = self._job.spawn(self._job.download_args(entry, self._archive), self._follow)
+        self.db.refresh_counts(self.download_id)
+        if self._failure:
+            raise self._failure
+        # 101 = stopped by the user's own --max-downloads or --break-on-existing.
+        if code not in (0, 101) and not _have(self._entry()):
+            message = self._last_error or f'yt-dlp stopped with exit code {code}'
+            raise RunFailed(clean_message(message), list_failure_kind(message))
+
+    def _follow(self, process):
+        for line in process.lines():
+            if self.stopping:
+                break  # what a dying process prints says nothing about the videos
+            event, data = parse_line(strip_ansi(line))
+            handler = getattr(self, f'_on_{event}', None)
+            if handler:
+                handler(data)
+            elif line.strip():
+                self._log('debug', line)
+            if self._failure:
+                process.stop()
+                break
+        return process.wait()
+
+    def _on_item(self, data):
+        self._current = None
+        self._set_live(stage='checking', item=data[0], items=data[1])
+        self._log('debug', f'[download] Downloading item {data[0]} of {data[1]}')
+
+    def _on_opening(self, url):
+        """yt-dlp is about to look up an address: usually the next video."""
+        self._log('debug', f'Extracting URL: {url}')
+        self._current = self._by_url.get(url)
+        if self._current:
+            self._set_live(stage='checking', title=self._current['title'], video_key=self._current['video_key'],
+                           item=self.live.get('item'), items=self.live.get('items'))
+
+    def _on_before(self, info):
+        """yt-dlp has picked a video and is about to download it."""
+        self._on_disk = False
+        self._current = self._find_video(info)
+        if info.get('title') and not self._current['title']:
+            self._update_current(title=info['title'])
+        self._set_live(stage='starting', title=info.get('title'), video_key=self._current['video_key'],
+                       item=self.live.get('item'), items=self.live.get('items'))
+        self._log('info', f'[download] {info.get("title")}')
+
+    def _on_sleep(self, seconds):
+        self._set_live(keep=True, stage='sleeping', sleep_until=time.time() + seconds, sleep_total=seconds)
+        self._log('info', f'[download] Sleeping {seconds:.0f} seconds ...')
+
+    def _on_progress(self, p):
+        if self._on_disk and p.get('downloaded_bytes') is None:
+            return  # yt-dlp reports a file it found complete as "finished"
+        now = time.monotonic()
+        finished = p.get('status') == 'finished'
+        if not finished and now - self._last_progress < 0.25:
             return
-        self._counted_title_skips.add(key)
-        self.db.increment_download(self.download_id, archived_videos=1)
-        self._log('info', f'Already downloaded, skipping by title: {info_dict.get("title")}')
+        self._last_progress = now
+        self._on_disk = False
+        info = p['info']
+        has_video, has_audio = (info.get(k) not in (None, 'none') for k in ('vcodec', 'acodec'))
+        stage = 'audio' if has_audio and not has_video else 'video' if has_video and not has_audio else 'media'
+        total = p.get('total_bytes') or p.get('total_bytes_estimate') or 0
+        done = p.get('downloaded_bytes') or 0
+        percent = 100.0 if finished else min(done / total * 100, 100) if total else None
+        if percent is not None and stage == self.live['stage']:
+            percent = max(percent, self.live.get('percent') or 0)  # size estimates wobble
+        title = info.get('title')
+        self._set_live(keep=True, stage=stage, title=title, percent=percent, done=done, total=total,
+                       speed=None if finished else p.get('speed'), eta=None if finished else p.get('eta'))
+        shown = f'{percent:.1f}%' if percent is not None else f'{done / 1048576:.2f}MiB'
+        size = f' of {total / 1048576:.2f}MiB' if total else ''
+        speed = f' at {p["speed"] / 1048576:.2f}MiB/s' if p.get('speed') else ''
+        self._log('debug', f'[download] {title} ({stage}): {shown}{size}{speed}',
+                  key=f'dl-{self.download_id}-{info.get("id")}-{stage}')
 
-    def _on_progress(self, d):
-        if self._stop_event.is_set():
-            raise Exception("Download cancelled by user")
+    def _on_processing(self, step):
+        if step == 'MoveFiles':
+            return
+        self._on_disk = False
+        self._set_live(keep=True, stage='merging' if step == 'Merger' else 'processing')
+        self._log('debug', '[Merger] Joining video and audio' if step == 'Merger' else f'[{step}]')
 
-        self._pause_event.wait()
+    def _on_on_disk(self, _):
+        self._on_disk = True
 
-        # If a blocking error was seen but couldn't abort from the logger (e.g.
-        # the engine swallowed it), abort now that a hook is firing.
-        if self._abort_raised:
-            raise BlockingError(self._blocking_error or 'blocking error')
+    def _on_saved(self, info):
+        self._current = self._find_video(info)
+        path = info.get('filepath')
+        now = self.db.now_iso()
+        fresh = not self._on_disk
+        if fresh and not self._saved:
+            # "New" means saved during the latest pass that saved anything.
+            self.db.clear_new(self.download_id)
+        values = {'status': 'done', 'is_new': int(fresh), 'error': None, 'filepath': path, 'filesize': _size(path),
+                  'title': self._current['title'] or info.get('title'),
+                  'duration': self._current['duration'] or info.get('duration')}
+        if fresh:
+            values['downloaded_at'] = now
+        self._update_current(**values)
+        self._network_failures = 0
+        if fresh:
+            self._saved += 1
+            self.db.update_download(self.download_id, last_download_at=now)
+            if self._job.proxy:
+                self.proxies.report_success(self._job.proxy)
+        self.db.refresh_counts(self.download_id)
+        self._log('success', f'Saved: {info.get("title")}' if fresh else f'Already in the folder: {info.get("title")}')
+        self._current = None
+        self._set_live(stage='checking', item=self.live.get('item'), items=self.live.get('items'))
 
-        if self.engine_manager.update_in_progress:
-            self._log('info', 'Engine update in progress. Pausing for hotswap.')
-            self.db.set_status(self.download_id, 'paused')
-            raise Exception("Paused for engine hotswap")
+    def _on_archived(self, video_key):
+        video = self._videos.get(video_key)
+        if video and video['status'] != 'done':
+            self._current = video
+            self._update_current(status='done', error=None)
+            self._current = None
+            self.db.refresh_counts(self.download_id)
 
-        status = d.get('status')
+    def _on_warning(self, message):
+        self._log('warning', message)
 
-        if status == 'downloading':
-            speed = d.get('speed')
-            eta = d.get('eta')
-            downloaded = d.get('downloaded_bytes', 0)
-            total = d.get('total_bytes') or d.get('total_bytes_estimate', 0)
-            title = d.get('info_dict', {}).get('title', 'Unknown')
+    def _on_error(self, data):
+        """One video failed, or the whole run did."""
+        message, kind = clean_message(data['message']), classify(data['message'])
+        self._last_error = data['message']
+        self._log('error', message)
+        if kind in BLOCKING:
+            self._failure = RunFailed(message, kind)
+            return
+        video = self._videos.get(data['video_id']) or self._current
+        if not video:
+            return
+        self._current = video
+        self._update_current(status='unavailable' if kind == 'unavailable' else 'failed', error=message)
+        self._current = None
+        self.db.refresh_counts(self.download_id)
+        if kind == 'network':
+            self._network_failures += 1
+            if self._network_failures >= MAX_NETWORK_FAILURES:
+                self._failure = RunFailed(message, kind)
 
-            self.db.update_download(
-                self.download_id,
-                current_video=title,
-                current_speed=speed,
-                current_eta=eta
-            )
+    def _find_video(self, info):
+        """The row for a video yt-dlp is talking about; added if the scan missed it."""
+        key = str(info.get('id') or info.get('webpage_url') or info.get('title'))
+        # Some feeds only reveal IDs once a video is opened, hence the fallbacks.
+        video = self._videos.get(key) or self._by_url.get(info.get('webpage_url')) or self._current
+        if video is None:
+            position = max((v['position'] for v in self._videos.values()), default=0) + 1
+            self.db.insert_video(self.download_id, video_key=key, position=position, title=info.get('title'),
+                                 extractor=info.get('extractor_key'), url=info.get('webpage_url'),
+                                 duration=info.get('duration'))
+            video = next(v for v in self.db.get_videos(self.download_id) if v['video_key'] == key)
+            self._videos[key] = video
+        return video
 
-            if total and total > 0:
-                pct = (downloaded / total) * 100
-                speed_str = f"{speed / 1024 / 1024:.1f}MB/s" if speed else "N/A"
-                eta_str = f"{eta // 60}m{eta % 60}s" if eta else "N/A"
-                self._log('debug', f'Downloading: {title} - {pct:.1f}% at {speed_str} ETA {eta_str}')
+    def _update_current(self, **values):
+        self._current.update(values)
+        self.db.update_video(self._current['id'], **values)
 
-        elif status == 'finished':
-            # A blocking error (bot-check / rate-limit / network) already flagged
-            # this run for abort -- do NOT tally anything as completed, so a
-            # video that was really skipped/blocked never counts as downloaded.
-            if self._abort_raised or self._blocking_error:
-                return
-            # Count the parent video once, even though separate video/audio
-            # streams each emit their own 'finished' event.
-            info = d.get('info_dict', {})
-            key = info.get('id') or info.get('display_id') or d.get('filename')
-            if key not in self._counted_done:
-                self._counted_done.add(key)
-                self.db.increment_download(self.download_id, completed_videos=1)
-            self.db.update_download(self.download_id, current_speed=None, current_eta=None)
-            self._log('info', f'Finished: {info.get("title", "video")}')
+    # ---- outcomes -----------------------------------------------------------------------
+    def _finish(self):
+        entry = self._entry()
+        self._set_status('completed', error_message=None, last_run_at=self.db.now_iso(),
+                         retry_count=0, proxy_rotations=0, retry_at=None)
+        summary = f'{self._saved} new, {_have(entry) - self._saved} already had'
+        if entry['failed_videos']:
+            summary += f', {entry["failed_videos"]} failed'
+        if entry['unavailable_videos']:
+            summary += f', {entry["unavailable_videos"]} unavailable'
+        self._log('success', f'Finished "{entry["name"] or entry["title"]}": {summary}')
 
-        elif status == 'error':
-            info = d.get('info_dict', {})
-            key = info.get('id') or info.get('display_id') or d.get('filename')
-            if key not in self._counted_failed:
-                self._counted_failed.add(key)
-                self.db.increment_download(self.download_id, failed_videos=1)
+    def _handle_failure(self, message, kind):
+        if self.stopping:
+            return
+        job, switched = self._job, False
+        if job and kind in (*BLOCKING, 'network') and not job.brings_own_proxy:
+            # A flagged address or a dead proxy is worthless from here on.
+            switched = self.proxies.trigger(kind.replace('_', ' '), failed_proxy=job.proxy,
+                                            hard=kind in ('bot_check', 'proxy')) is not None
+        if not self.stopping:
+            self.errors.handle(self.download_id, message, kind, proxy_switched=switched,
+                               progressed=self._saved > 0)
 
-    def _cleanup_part_files(self):
-        try:
-            output_dir = self.entry.get('download_dir') or self.config.get('output_dir', '')
-            if not output_dir or not os.path.isdir(output_dir):
-                return
-            for part_file in glob.glob(os.path.join(output_dir, '**', '*.part'), recursive=True):
-                try:
-                    os.remove(part_file)
-                    self._log('info', f'Cleaned up partial file: {os.path.basename(part_file)}')
-                except OSError:
-                    pass
-        except Exception:
-            pass
+    # ---- plumbing --------------------------------------------------------------------------
+    def _set_status(self, status, **extra):
+        if not self.stopping:
+            self.db.set_status(self.download_id, status, **extra)
 
-    def _log(self, level, message):
-        self.db.add_log(self.download_id, level, message)
-        if self.log_callback:
-            self.log_callback(self.download_id, level, message)
+    def _set_live(self, keep=False, **values):
+        """Replace the live details or, with ``keep``, update them."""
+        base = dict(self.live) if keep else {'started_at': self.live['started_at']}
+        if values['stage'] != 'sleeping':
+            base.pop('sleep_until', None)
+            base.pop('sleep_total', None)
+        if values['stage'] in ('sleeping', 'merging', 'processing'):
+            for name in ('percent', 'done', 'total', 'speed', 'eta'):
+                base.pop(name, None)
+        self.live = {**base, **values}
+
+    def _log(self, level, message, key=None):
+        self._log_callback(self.download_id, level, message, key=key)
+
+
+def _have(entry):
+    """How many of the list's videos are downloaded."""
+    return (entry['completed_videos'] or 0) + (entry['archived_videos'] or 0)
+
+
+def _size(path):
+    try:
+        return os.path.getsize(path)
+    except (OSError, TypeError):
+        return None

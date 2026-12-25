@@ -1,201 +1,117 @@
-import threading
-from datetime import datetime, timedelta
+"""Classifies yt-dlp errors and decides what a failed run does next."""
 
-# Signals that mean the *IP* is being throttled/flagged (a fresh proxy can get
-# past these). Substrings are matched against a lower-cased error message, so
-# they must stay lower-case. Apostrophes appear in both ASCII (') and unicode
-# (’) form in yt-dlp/YouTube output, so we list the bot-check both ways.
-RATE_LIMIT_SIGNALS = [
-    "http error 429",
-    "sign in to confirm",
-    "not a bot",
-    "confirm you're not a bot",
-    "confirm you are not a bot",
-    "confirm you’re not a bot",
-    "too many requests",
-    "rate limit",
-    "rate-limit",
-    "please slow down",
-    "you are downloading too fast",
-    "unusual traffic",
-    "automated queries",
-    "verify you're human",
-    "verify you are human",
-    "verify you’re human",
-    "captcha",
-]
+import re
+from datetime import datetime, timedelta, timezone
 
-# Network-level failures that a proxy switch can plausibly get past. Includes
-# broken-proxy signals (a dead proxy, or an HTTP-only proxy that can't tunnel
-# HTTPS -> "SSL: WRONG_VERSION_NUMBER") so we rotate off it.
-NETWORK_SIGNALS = [
-    "http error 403",
-    "connection reset",
-    "connection refused",
-    "connection timed out",
-    "timed out",
-    "temporary failure in name resolution",
-    "unable to connect",
-    "unable to connect to proxy",
-    "cannot connect to proxy",
-    "tunnel connection failed",
-    "remote end closed connection",
-    "unable to download webpage",
-    "wrong_version_number",
-    "your proxy appears",
-    "proxyerror",
-]
+# Signals that mean the *IP or session* is being throttled/flagged. Matched
+# against a lower-cased message with typographic apostrophes flattened.
+BOT_CHECK_SIGNALS = (
+    'not a bot', 'unusual traffic', 'automated queries', "verify you're human",
+    'verify you are human', 'captcha',
+)
+RATE_LIMIT_SIGNALS = (
+    'http error 429', 'too many requests', 'rate limit', 'rate-limit', 'ratelimit',
+    'please slow down', 'you are downloading too fast',
+)
+PROXY_SIGNALS = (
+    'unable to connect to proxy', 'cannot connect to proxy', 'tunnel connection failed',
+    'your proxy appears', 'proxyerror', 'wrong_version_number', 'socks server',
+)
+NETWORK_SIGNALS = (
+    'http error 403', 'http error 5', 'connection reset', 'connection refused',
+    'connection aborted', 'timed out', 'temporary failure in name resolution',
+    'name or service not known', 'getaddrinfo failed', 'network is unreachable',
+    'unable to connect', 'remote end closed connection', 'incompleteread',
+)
+# The video itself can't be had (right now, or without signing in). Nothing to
+# do with the connection, so these never trigger retries or proxies.
+UNAVAILABLE_SIGNALS = (
+    'private video', 'video is private', 'video unavailable', 'video is unavailable',
+    'video is not available', 'video has been removed', 'no longer available', 'account has been terminated',
+    'members-only', 'members only', "channel's members", 'join this channel', 'confirm your age', 'age-restricted',
+    'inappropriate for some users', 'in your country', 'from your location', 'copyright',
+    'requires payment', 'purchase', 'premieres in', 'live event will begin', 'this live event has ended',
+    'drm protected', 'http error 404', 'http error 410',
+)
+# The list can never work as entered; retrying is pointless.
+FATAL_SIGNALS = (
+    'unsupported url', 'is not a valid url', 'playlist does not exist', 'channel does not exist',
+    'no suitable extractor', 'no such option', 'invalid format specification', 'failed to load cookies',
+    'requested format is not available',
+)
 
-# Escalating cool-down used when we have NO fresh proxy to switch to and must
-# simply wait out the rate limit.
-BACKOFF_SCHEDULE = [300, 900, 1800]
-# Short delay used when we just switched to a fresh proxy -- retry quickly
-# rather than waiting out a limit that the new IP isn't subject to.
+# Cool-down used when there is no fresh proxy to switch to.
+BACKOFF_SCHEDULE = (300, 900, 1800)
+# Pause before retrying on a fresh proxy: that IP isn't subject to the limit.
 PROXY_SWITCH_DELAY = 20
-# How many fresh proxies to try before giving up on an item. Free proxies are
-# flaky, so a single bot-check shouldn't fail the item -- we rotate through a
-# good number of them first. Tracked separately from the wait-out retry budget.
+# Fresh proxies to try before giving up on a list. Free proxies are flaky, so
+# this is generous and tracked apart from the wait-it-out budget.
 MAX_PROXY_ROTATIONS = 12
+# Delay before retrying after an ordinary error.
+RETRY_DELAY = 15
+
+
+def classify(message):
+    """Return bot_check | rate_limit | proxy | network | unavailable | fatal | other."""
+    low = str(message).lower().replace('\u2019', "'")
+    # Order matters: YouTube words its rate limit as "Video unavailable ... rate-limited".
+    for kind, signals in (('bot_check', BOT_CHECK_SIGNALS), ('rate_limit', RATE_LIMIT_SIGNALS),
+                          ('unavailable', UNAVAILABLE_SIGNALS), ('fatal', FATAL_SIGNALS),
+                          ('proxy', PROXY_SIGNALS), ('network', NETWORK_SIGNALS)):
+        if any(s in low for s in signals):
+            return kind
+    return 'other'
+
+
+def clean_message(message):
+    """Trim yt-dlp's bug-report boilerplate off an error."""
+    text = re.sub(r'^ERROR:\s*', '', str(message).strip())
+    text = re.split(r'\s*(?:;|\.)\s*please report this issue on|\s*\(caused by ', text, maxsplit=1)[0]
+    return text.strip()
 
 
 class ErrorHandler:
-    def __init__(self, db_module, log_callback=None, proxy_manager=None):
-        self.db = db_module
-        self.log_callback = log_callback
-        self.proxy_manager = proxy_manager
-        self._retry_timers = {}
+    """Turns a failed run into the list's next state.
 
-    def detect_error_type(self, error_msg):
-        error_lower = str(error_msg).lower()
-        for signal in RATE_LIMIT_SIGNALS:
-            if signal in error_lower:
-                return 'rate_limit'
-        for signal in NETWORK_SIGNALS:
-            if signal in error_lower:
-                return 'network_error'
-        return 'download_error'
+    Cool-downs are stored as a ``retry_at`` time on the list and picked up by the
+    dispatcher, so they survive a restart of the app.
+    """
 
-    def handle_error(self, download_id, error_msg, entry, proxy_switched=False, progressed=False):
-        """Decide how to react to a failed run.
+    def __init__(self, db, log):
+        self.db = db
+        self._log = log
 
-        ``proxy_switched`` -> we already rotated to a fresh proxy, so retry soon.
-        ``progressed``     -> videos were downloaded this run, so don't spend the
-                              retry budget; reset it and keep going.
-        """
-        error_type = self.detect_error_type(error_msg)
-        if error_type in ('rate_limit', 'network_error'):
-            return self._handle_blocking(download_id, error_msg, entry,
-                                         error_type, proxy_switched, progressed)
-        return self._handle_download_error(download_id, error_msg, entry, progressed)
-
-    def _handle_blocking(self, download_id, error_msg, entry, error_type,
-                         proxy_switched, progressed):
-        title = error_type.replace("_", " ").title()
-
+    def handle(self, download_id, message, kind, proxy_switched=False, progressed=False):
+        """``proxy_switched``: already moved to a fresh proxy, so retry soon.
+        ``progressed``: videos were saved this run, so the retry budget resets."""
+        entry = self.db.get_download(download_id)
+        if not entry:
+            return
+        if kind == 'fatal':
+            return self._fail(download_id, message)
         if proxy_switched:
-            # We rotated to a fresh proxy. A flagged/blocked IP is not the
-            # connection's fault, so don't spend the small wait-out retry budget
-            # on it. Instead keep rotating through proxies (tracked separately)
-            # until we find one that works or exhaust the rotation budget.
-            rotations = 0 if progressed else (entry.get('proxy_rotations') or 0)
-            if rotations >= MAX_PROXY_ROTATIONS:
-                self.db.set_status(
-                    download_id, 'failed',
-                    error_message=f"Tried {MAX_PROXY_ROTATIONS} proxies, still blocked: {error_msg}")
-                self._log(download_id, 'error',
-                          f'Exhausted {MAX_PROXY_ROTATIONS} proxy rotations without getting '
-                          f'past the block. Marking as failed.')
-                return 'failed'
+            rotation = (0 if progressed else entry.get('proxy_rotations') or 0) + 1
+            if rotation > MAX_PROXY_ROTATIONS:
+                return self._fail(download_id, f'Tried {MAX_PROXY_ROTATIONS} proxies, still blocked: {message}')
+            return self._cool_down(
+                download_id, message, PROXY_SWITCH_DELAY, f'proxy {rotation} of {MAX_PROXY_ROTATIONS}',
+                proxy_rotations=rotation, retry_count=0)
 
-            # Reset the wait-out retry budget while we are actively making proxy
-            # progress, so a later "no proxy available" stretch still gets its
-            # full set of cool-down attempts.
-            self.db.update_download(
-                download_id,
-                status='rate_limited',
-                error_message=error_msg,
-                proxy_rotations=rotations + 1,
-                retry_count=0,
-            )
-            progressed_note = ' (made progress, budget reset)' if progressed else ''
-            self._log(download_id, 'warning',
-                      f'{title} -- switched to a fresh proxy; retrying in {PROXY_SWITCH_DELAY}s '
-                      f'(proxy rotation {rotations + 1}/{MAX_PROXY_ROTATIONS}){progressed_note}')
-            self._schedule_retry(download_id, PROXY_SWITCH_DELAY)
-            return 'rate_limited'
+        attempt = (0 if progressed else entry.get('retry_count') or 0) + 1
+        limit = entry.get('max_retries')
+        limit = 3 if limit is None else limit
+        if attempt > limit:
+            return self._fail(download_id, message)
+        blocked = kind in ('bot_check', 'rate_limit', 'proxy', 'network')
+        delay = BACKOFF_SCHEDULE[min(attempt, len(BACKOFF_SCHEDULE)) - 1] if blocked else RETRY_DELAY
+        self._cool_down(download_id, message, delay, f'attempt {attempt} of {limit}', retry_count=attempt)
 
-        # No fresh proxy to switch to -- wait out the limit with escalating
-        # backoff, bounded by the per-item retry budget.
-        retry_count = 0 if progressed else entry.get('retry_count', 0)
-        max_retries = entry.get('max_retries', 3)
-        if retry_count >= max_retries:
-            self.db.set_status(download_id, 'failed',
-                               error_message=f"Max retries exceeded: {error_msg}")
-            self._log(download_id, 'error',
-                      f'Blocking error exceeded max retries ({max_retries}). Marking as failed.')
-            return 'failed'
+    def _fail(self, download_id, message):
+        self.db.set_status(download_id, 'failed', error_message=message, retry_at=None)
+        self._log(download_id, 'error', f'Failed: {message}')
 
-        delay = BACKOFF_SCHEDULE[min(retry_count, len(BACKOFF_SCHEDULE) - 1)]
-        self.db.update_download(
-            download_id,
-            status='rate_limited',
-            error_message=error_msg,
-            retry_count=retry_count + 1,
-        )
-        progressed_note = ' (made progress, budget reset)' if progressed else ''
-        self._log(download_id, 'warning',
-                  f'{title} -- waiting out the limit (no proxy available); retrying in '
-                  f'{delay}s (attempt {retry_count + 1}/{max_retries}){progressed_note}')
-        self._schedule_retry(download_id, delay)
-        return 'rate_limited'
-
-    def _schedule_retry(self, download_id, delay):
-        self.cancel_retry(download_id)
-        timer = threading.Timer(delay, self._retry_callback, args=[download_id])
-        timer.daemon = True
-        timer.start()
-        self._retry_timers[download_id] = timer
-
-    def _handle_download_error(self, download_id, error_msg, entry, progressed=False):
-        retry_count = 0 if progressed else entry.get('retry_count', 0)
-        max_retries = entry.get('max_retries', 3)
-
-        if retry_count >= max_retries:
-            self.db.set_status(download_id, 'failed', error_message=error_msg)
-            self._log(download_id, 'error', f'Download failed after {max_retries} retries: {error_msg}')
-            return 'failed'
-
-        # CRITICAL: put the item back to 'queued' so the dispatcher actually
-        # re-runs it. Previously the status was left at 'downloading' with no
-        # live worker, so the item became a zombie that never retried.
-        self.db.update_download(
-            download_id,
-            status='queued',
-            retry_count=retry_count + 1,
-            error_message=error_msg
-        )
-
-        self._log(download_id, 'warning',
-                  f'Download error (attempt {retry_count + 1}/{max_retries}); re-queued: {error_msg}')
-        return 'retry'
-
-    def _retry_callback(self, download_id):
-        try:
-            entry = self.db.get_download(download_id)
-            if entry and entry['status'] == 'rate_limited':
-                self.db.set_status(download_id, 'queued', error_message=None)
-                self._log(download_id, 'info', 'Cooldown finished. Re-queued for download.')
-        except Exception:
-            pass
-        finally:
-            self._retry_timers.pop(download_id, None)
-
-    def cancel_retry(self, download_id):
-        timer = self._retry_timers.pop(download_id, None)
-        if timer:
-            timer.cancel()
-
-    def _log(self, download_id, level, message):
-        self.db.add_log(download_id, level, message)
-        if self.log_callback:
-            self.log_callback(download_id, level, message)
+    def _cool_down(self, download_id, message, delay, note, **fields):
+        retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
+        self.db.set_status(download_id, 'rate_limited', error_message=message,
+                           retry_at=retry_at.strftime('%Y-%m-%dT%H:%M:%SZ'), **fields)
+        self._log(download_id, 'warning', f'{message} -- trying again in {delay}s ({note})')

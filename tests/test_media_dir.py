@@ -1,61 +1,67 @@
-"""Tests for config.get_media_dir (where a item's videos are written/scanned)."""
+"""Where a list's videos are written, and that the same place is scanned for them."""
 import os
-import sys
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
 import config
+from core import local_library
+from tests.helpers import AppCase
+
+CFG = {'output_dir': '/base'}
 
 
-class GetMediaDirTest(unittest.TestCase):
-    def test_single_video_uses_output_dir_directly(self):
-        entry = {'download_dir': None, 'url': 'https://youtu.be/abc',
-                 'total_videos': 1, 'title': 'My Video'}
-        cfg = {'output_dir': '/base'}
-        self.assertEqual(config.get_media_dir(entry, cfg, playlist_title='My Video'), '/base')
+class SubfolderTest(unittest.TestCase):
+    def test_known_kind_decides(self):
+        self.assertFalse(config.uses_playlist_subfolder({'kind': 'video', 'total_videos': 1}))
+        self.assertTrue(config.uses_playlist_subfolder({'kind': 'playlist', 'total_videos': 1}))
+        self.assertTrue(config.uses_playlist_subfolder({'kind': 'channel', 'total_videos': 0}))
 
-    def test_playlist_uses_subfolder(self):
-        entry = {'download_dir': None, 'url': 'https://yt/playlist?list=X',
-                 'total_videos': 12, 'title': 'Cool Playlist'}
-        cfg = {'output_dir': '/base'}
-        # No special chars -> the fallback sanitiser leaves the name intact.
-        self.assertEqual(config.get_media_dir(entry, cfg, playlist_title='Cool Playlist'),
-                         os.path.join('/base', 'Cool Playlist'))
+    def test_guess_before_the_first_scan(self):
+        self.assertFalse(config.uses_playlist_subfolder({'url': 'https://youtu.be/abc', 'total_videos': 1}))
+        self.assertTrue(config.uses_playlist_subfolder({'url': 'https://yt/playlist?list=X', 'total_videos': 5}))
+        self.assertTrue(config.uses_playlist_subfolder({'url': 'https://yt/@channel/', 'total_videos': 0}))
 
-    def test_per_item_download_dir_overrides_output_dir(self):
-        entry = {'download_dir': '/custom', 'url': 'https://youtu.be/abc',
-                 'total_videos': 1, 'title': 'V'}
-        cfg = {'output_dir': '/base'}
-        self.assertEqual(config.get_media_dir(entry, cfg, playlist_title='V'), '/custom')
+    def test_the_users_choice_wins(self):
+        self.assertTrue(config.uses_playlist_subfolder({'kind': 'video', 'subfolder': 'always'}))
+        self.assertFalse(config.uses_playlist_subfolder({'kind': 'playlist', 'subfolder': 'never'}))
 
-    def test_trailing_slash_url_treated_as_playlist(self):
-        # get_ydl_opts uses the same rule, so a channel/playlist URL ending in
-        # '/' gets a subfolder even before total_videos is known.
-        entry = {'download_dir': None, 'url': 'https://yt/@channel/',
-                 'total_videos': 0, 'title': 'Chan'}
-        cfg = {'output_dir': '/base'}
-        self.assertEqual(config.get_media_dir(entry, cfg, playlist_title='Chan'),
-                         os.path.join('/base', 'Chan'))
 
-    def test_media_dir_matches_ydl_opts_outtmpl(self):
-        # The directory we scan must be the directory yt-dlp writes into.
-        cfg = {'output_dir': '/base'}
-        for entry in (
-            {'download_dir': None, 'url': 'https://youtu.be/abc',
-             'total_videos': 1, 'title': 'Single'},
-            {'download_dir': None, 'url': 'https://yt/playlist?list=X',
-             'total_videos': 5, 'title': 'PL'},
-        ):
-            media_dir = config.get_media_dir(entry, cfg, playlist_title=entry['title'])
-            outtmpl_dir = os.path.dirname(config.get_ydl_opts(entry, cfg)['outtmpl'])
-            # For single videos both are the base dir; for playlists outtmpl has a
-            # %(playlist_title)s placeholder whose sanitized value is the folder.
-            if config._uses_playlist_subfolder(entry):
-                self.assertTrue(outtmpl_dir.endswith('%(playlist_title)s'))
-                self.assertEqual(os.path.dirname(media_dir), os.path.dirname(outtmpl_dir))
-            else:
-                self.assertEqual(media_dir, outtmpl_dir)
+class PathsTest(unittest.TestCase):
+    PLAYLIST = {'kind': 'playlist', 'title': 'Cool Playlist'}
+
+    def test_media_folder(self):
+        self.assertEqual(config.get_media_dir({'kind': 'video', 'title': 'V'}, CFG), '/base')
+        self.assertEqual(config.get_media_dir(self.PLAYLIST, CFG), os.path.join('/base', 'Cool Playlist'))
+
+    def test_a_lists_own_folder_wins_over_the_general_one(self):
+        self.assertEqual(config.get_media_dir({'kind': 'video', 'download_dir': '/own'}, CFG), '/own')
+        self.assertEqual(config.archive_path({**self.PLAYLIST, 'download_dir': '/own'}, CFG),
+                         os.path.join('/own', '.archive.txt'))
+
+    def test_output_template(self):
+        self.assertEqual(config.output_template({'kind': 'video'}, CFG), os.path.join('/base', '%(title)s.%(ext)s'))
+        self.assertEqual(config.output_template(self.PLAYLIST, CFG),
+                         os.path.join('/base', '%(playlist_title,title)s', '%(title)s.%(ext)s'))
+        # A percent sign in the folder's own name must not be read as a field.
+        self.assertEqual(config.output_template({'kind': 'video', 'download_dir': '/100% mine'}, CFG),
+                         os.path.join('/100%% mine', '%(title)s.%(ext)s'))
+
+    def test_own_output_option_is_noticed(self):
+        self.assertTrue(config.overrides_output({'args': '-o "x/%(title)s.%(ext)s"'}, CFG))
+        self.assertTrue(config.overrides_output({'args': '--paths /else'}, CFG))
+        self.assertFalse(config.overrides_output({'args': '-f best'}, CFG))
+
+
+class FindFolderTest(AppCase):
+    def test_existing_folder_is_found_under_another_spelling(self):
+        # yt-dlp on Windows and older versions replace characters differently.
+        os.makedirs(os.path.join(self.out, 'AC_DC_ Live'))
+        self.assertEqual(local_library.find_folder(self.out, 'AC/DC: Live'),
+                         os.path.join(self.out, 'AC_DC_ Live'))
+
+    def test_new_folder_is_named_like_yt_dlp_names_it(self):
+        self.assertEqual(local_library.find_folder(self.out, 'What? / Why: "x"'),
+                         os.path.join(self.out, 'What？ ⧸ Why： ＂x＂'))
+        self.assertIsNone(local_library.find_folder(self.out, ''))
 
 
 if __name__ == '__main__':

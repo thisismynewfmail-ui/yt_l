@@ -1,110 +1,65 @@
-"""The download worker's match_filter skips videos already on disk by title."""
+"""Videos that are already on disk are recognised by title and not fetched again."""
 import os
-import sys
-import tempfile
-import shutil
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from core.download_worker import DownloadWorker
+from tests.helpers import QueueCase
 
 
-class FakeDB:
-    """Minimal stand-in: records archived increments and logs."""
-    def __init__(self):
-        self.archived = 0
-        self.logs = []
+class SkipByTitleTest(QueueCase):
+    def test_only_the_missing_video_is_downloaded(self):
+        self.write('downloads/A list/First.mp4')
+        self.write('downloads/A list/Third.mkv')
+        result = self.run_list()
+        self.assertEqual((result['status'], result['total'], result['done'], result['new']), ('completed', 3, 3, 1))
+        self.assertEqual(self.files('A list'), ['First.mp4', 'Second.mp4'])
+        self.assertIn(('success', 'Finished "A list": 1 new, 2 already had'), self.log)
 
-    def increment_download(self, download_id, **kwargs):
-        self.archived += kwargs.get('archived_videos', 0)
+    def test_nothing_is_started_when_everything_is_there(self):
+        for title in ('First', 'Second', 'Third'):
+            self.write(f'downloads/A list/{title}.mp4')
+        self.assertEqual(self.run_list()['done'], 3)
+        self.assertEqual((len(self.calls('listing')), len(self.calls('download'))), (1, 0))
 
-    def add_log(self, download_id, level, message):
-        self.logs.append((level, message))
+    def test_recognised_files_are_added_to_the_archive(self):
+        self.write('downloads/A list/First.mp4')
+        self.run_list()
+        with open(os.path.join(self.out, '.archive.txt'), encoding='utf-8') as f:
+            self.assertEqual(f.read().split('\n'), ['site a', 'site b', 'site c', ''])
 
+    def test_files_only_yt_dlp_itself_can_match_are_not_called_new(self):
+        # Some feeds give no titles until a video is opened.
+        self.site(self.LIST, videos=['a First', 'b Second'], title='A list', raw={
+            '_type': 'playlist', 'title': 'A list',
+            'entries': [{'_type': 'url', 'url': f'https://site/watch?v={x}'} for x in 'ab']})
+        self.write('downloads/A list/First.mp4')
+        result = self.run_list()
+        self.assertEqual((result['done'], result['new']), (2, 1))
+        self.assertIn(('success', 'Already in the folder: First'), self.log)
+        self.assertEqual(self.titles(result['id'], 'done'), ['First', 'Second'])
 
-def make_worker(db, entry, cfg):
-    # engine_manager / error_handler are unused by the match_filter path.
-    return DownloadWorker(entry=entry, config=cfg, engine_manager=None,
-                          error_handler=None, db=db, proxy_manager=None,
-                          log_callback=None)
+    def test_a_list_only_looks_in_its_own_folder(self):
+        self.write('downloads/Another list/First.mp4')
+        self.assertEqual(self.run_list()['new'], 3)
 
+    def test_unfinished_downloads_do_not_count(self):
+        self.write('downloads/A list/First.mp4.part')
+        self.write('downloads/A list/First.f137.mp4')
+        self.assertEqual(self.run_list()['new'], 3)
 
-class SkipByTitleTest(unittest.TestCase):
-    def setUp(self):
-        self.dir = tempfile.mkdtemp()
+    def test_deleted_files_the_archive_still_knows_stay_deleted(self):
+        entry = self.run_list()
+        os.remove(os.path.join(self.out, 'A list', 'First.mp4'))
+        self.manager.recheck(entry['id'])
+        self.assertEqual(self.settle(entry['id'])['done'], 3)
+        self.assertEqual(self.files('A list'), ['Second.mp4', 'Third.mp4'])
 
-    def tearDown(self):
-        shutil.rmtree(self.dir, ignore_errors=True)
-
-    def _touch(self, name, subdir=None):
-        d = os.path.join(self.dir, subdir) if subdir else self.dir
-        os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, name), 'w') as f:
-            f.write('x')
-
-    def test_single_video_already_on_disk_is_skipped_and_counted(self):
-        self._touch('Existing Video.mp4')
-        db = FakeDB()
-        entry = {'id': 1, 'download_dir': self.dir, 'url': 'https://youtu.be/x',
-                 'total_videos': 1, 'title': 'Existing Video'}
-        worker = make_worker(db, entry, {'output_dir': self.dir})
-        flt = worker._make_already_downloaded_filter(entry)
-
-        # On disk -> rejected with a reason, counted once as archived.
-        reason = flt({'title': 'Existing Video', 'id': 'v1'})
-        self.assertIsInstance(reason, str)
-        self.assertIn('title', reason)
-        self.assertEqual(db.archived, 1)
-
-        # Not on disk -> kept (None), no extra count.
-        self.assertIsNone(flt({'title': 'Brand New Video', 'id': 'v2'}))
-        self.assertEqual(db.archived, 1)
-
-        # The same video seen twice (flat + full pass) is not double-counted.
-        flt({'title': 'Existing Video', 'id': 'v1'})
-        self.assertEqual(db.archived, 1)
-
-    def test_playlist_scopes_to_its_own_subfolder(self):
-        # File lives in the playlist's subfolder; detection must look there.
-        self._touch('Track A.mp4', subdir='My Playlist')
-        db = FakeDB()
-        entry = {'id': 2, 'download_dir': self.dir, 'url': 'https://yt/playlist?list=X',
-                 'total_videos': 3, 'title': 'My Playlist'}
-        worker = make_worker(db, entry, {'output_dir': self.dir})
-        flt = worker._make_already_downloaded_filter(entry)
-
-        reason = flt({'title': 'Track A', 'id': 'a', 'playlist_title': 'My Playlist'})
-        self.assertIsInstance(reason, str)
-        self.assertEqual(db.archived, 1)
-        # A different video in the same playlist is still downloaded.
-        self.assertIsNone(flt({'title': 'Track B', 'id': 'b', 'playlist_title': 'My Playlist'}))
-        self.assertEqual(db.archived, 1)
-
-    def test_playlist_container_is_not_filtered(self):
-        self._touch('Track A.mp4', subdir='My Playlist')
-        db = FakeDB()
-        entry = {'id': 3, 'download_dir': self.dir, 'url': 'https://yt/playlist?list=X',
-                 'total_videos': 3, 'title': 'My Playlist'}
-        worker = make_worker(db, entry, {'output_dir': self.dir})
-        flt = worker._make_already_downloaded_filter(entry)
-        # The playlist container itself must never be skipped.
-        self.assertIsNone(flt({'title': 'My Playlist', '_type': 'playlist'}))
-        self.assertEqual(db.archived, 0)
-
-    def test_skip_reason_does_not_trip_archive_signal_counting(self):
-        # The reject reason must NOT contain yt-dlp's "already been downloaded"
-        # phrase, or the LogAdapter would count the skip a second time.
-        from core.download_worker import ARCHIVE_SKIP_SIGNALS
-        self._touch('Existing Video.mp4')
-        db = FakeDB()
-        entry = {'id': 4, 'download_dir': self.dir, 'url': 'https://youtu.be/x',
-                 'total_videos': 1, 'title': 'Existing Video'}
-        worker = make_worker(db, entry, {'output_dir': self.dir})
-        flt = worker._make_already_downloaded_filter(entry)
-        reason = flt({'title': 'Existing Video', 'id': 'v1'})
-        for sig in ARCHIVE_SKIP_SIGNALS:
-            self.assertNotIn(sig, reason)
+    def test_deleted_files_come_back_once_the_archive_is_gone_too(self):
+        entry = self.run_list()
+        os.remove(os.path.join(self.out, 'A list', 'First.mp4'))
+        os.remove(os.path.join(self.out, '.archive.txt'))
+        self.manager.recheck(entry['id'])
+        self.assertEqual(self.settle(entry['id'])['new'], 1)
+        self.assertEqual(self.files('A list'), ['First.mp4', 'Second.mp4', 'Third.mp4'])
 
 
 if __name__ == '__main__':
