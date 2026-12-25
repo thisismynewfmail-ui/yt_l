@@ -1,16 +1,33 @@
-import sqlite3
+"""SQLite persistence for lists, their videos, logs and settings.
+
+Every thread gets its own connection (WAL mode), so the API, dispatcher and
+download workers never share a handle. ``revision`` is bumped on every write to
+the list/video tables; the event stream watches it to know when to push a fresh
+snapshot to the UI.
+"""
+
+import itertools
 import os
+import sqlite3
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 
 # Allow overriding the database location (used for tests so the real app.db is
 # never touched). Falls back to the bundled data/app.db.
 DB_PATH = os.environ.get(
     'YTDLP_DB_PATH',
-    os.path.join(os.path.dirname(os.path.dirname(__file__)), 'data', 'app.db')
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'app.db')
 )
 
+# Rows kept in log_entries; older lines are pruned so the file can't grow forever.
+MAX_LOG_ROWS = 20000
+_PRUNE_EVERY = 500
+
 _local = threading.local()
+_revision = itertools.count(1)
+_revision_lock = threading.Lock()
+revision = 0
+_log_writes = itertools.count(1)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS downloads (
@@ -38,6 +55,28 @@ CREATE TABLE IF NOT EXISTS downloads (
 
 CREATE INDEX IF NOT EXISTS idx_downloads_status ON downloads(status);
 
+CREATE TABLE IF NOT EXISTS videos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    download_id INTEGER NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0,
+    video_key TEXT NOT NULL,
+    extractor TEXT DEFAULT NULL,
+    title TEXT DEFAULT NULL,
+    url TEXT DEFAULT NULL,
+    duration REAL DEFAULT NULL,
+    folder TEXT DEFAULT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    is_new INTEGER NOT NULL DEFAULT 0,
+    listed INTEGER NOT NULL DEFAULT 1,
+    filepath TEXT DEFAULT NULL,
+    filesize INTEGER DEFAULT NULL,
+    downloaded_at TIMESTAMP DEFAULT NULL,
+    error TEXT DEFAULT NULL,
+    UNIQUE (download_id, video_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_videos_download ON videos(download_id, position);
+
 CREATE TABLE IF NOT EXISTS log_entries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     download_id INTEGER DEFAULT NULL,
@@ -54,37 +93,73 @@ CREATE TABLE IF NOT EXISTS app_config (
 );
 """
 
-
-def get_conn():
-    if not hasattr(_local, 'conn') or _local.conn is None:
-        os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-        _local.conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-        _local.conn.row_factory = sqlite3.Row
-        _local.conn.execute("PRAGMA journal_mode=WAL")
-        _local.conn.execute("PRAGMA foreign_keys=ON")
-    return _local.conn
-
-
-# Columns added after the initial release. (name -> column definition) These are
-# applied to pre-existing databases via a lightweight migration so upgrades do
-# not require dropping the data.
+# Columns added after the initial release (name -> definition). Applied to
+# pre-existing databases with ALTER TABLE, so upgrades never drop data.
 _MIGRATION_COLUMNS = {
     'archived_videos': 'INTEGER DEFAULT 0',
     'recheck_count': 'INTEGER DEFAULT 0',
     'last_checked_at': 'TIMESTAMP DEFAULT NULL',
-    # Cross-run counter: how many times we have rotated to a fresh proxy trying
-    # to get this item past a block. Kept separate from retry_count so proxy
-    # rotations don't burn the (small) wait-out retry budget.
+    # How many times we rotated to a fresh proxy trying to get this item past a
+    # block. Separate from retry_count so rotations don't burn the retry budget.
     'proxy_rotations': 'INTEGER DEFAULT 0',
+    # --- v3 -----------------------------------------------------------------
+    'name': 'TEXT DEFAULT NULL',               # user's own label; NULL = site title
+    'kind': 'TEXT DEFAULT NULL',               # playlist | channel | video
+    'args': 'TEXT DEFAULT NULL',               # NULL = follow the default arguments
+    'skip': 'INTEGER NOT NULL DEFAULT 0',      # 1 = passed over until toggled back on
+    'position': 'INTEGER DEFAULT NULL',        # queue order
+    'subfolder': "TEXT NOT NULL DEFAULT 'auto'",   # auto | always | never
+    'archive': "TEXT NOT NULL DEFAULT 'default'",  # default | on | off
+    'recheck': 'INTEGER NOT NULL DEFAULT 1',   # include in automatic re-checks
+    'unavailable_videos': 'INTEGER DEFAULT 0',
+    'last_run_at': 'TIMESTAMP DEFAULT NULL',       # last finished pass over the list
+    'last_download_at': 'TIMESTAMP DEFAULT NULL',  # last time a new file was saved
+    'retry_at': 'TIMESTAMP DEFAULT NULL',          # when a cooling-down list re-queues
 }
 
 
+def now_iso():
+    """Current UTC time as ISO-8601 with an explicit Z."""
+    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def _bump():
+    global revision
+    with _revision_lock:
+        revision = next(_revision)
+
+
+class _Connection(sqlite3.Connection):
+    """Belongs to one thread, and is closed when that thread ends."""
+
+    def __del__(self):
+        self.close()
+
+
+def get_conn():
+    conn = getattr(_local, 'conn', None)
+    if conn is None:
+        os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30, factory=_Connection)
+        conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA journal_mode=WAL')
+        conn.execute('PRAGMA synchronous=NORMAL')
+        _local.conn = conn
+    return conn
+
+
 def _migrate(conn):
-    existing = {row['name'] for row in conn.execute("PRAGMA table_info(downloads)")}
+    existing = {row['name'] for row in conn.execute('PRAGMA table_info(downloads)')}
     for col, ddl in _MIGRATION_COLUMNS.items():
         if col not in existing:
-            conn.execute(f"ALTER TABLE downloads ADD COLUMN {col} {ddl}")
-    conn.commit()
+            conn.execute(f'ALTER TABLE downloads ADD COLUMN {col} {ddl}')
+    if 'position' not in existing:
+        conn.execute('UPDATE downloads SET position = id WHERE position IS NULL')
+    if 'last_run_at' not in existing:
+        conn.execute('UPDATE downloads SET last_run_at = last_checked_at')
+    if 'last_download_at' not in existing:
+        # Best available evidence for rows written by older versions.
+        conn.execute('UPDATE downloads SET last_download_at = updated_at WHERE completed_videos > 0')
 
 
 def init_db():
@@ -92,95 +167,81 @@ def init_db():
     conn.executescript(SCHEMA)
     _migrate(conn)
     conn.commit()
+    _prune_logs(conn)
+    _bump()
 
 
-def _row_to_dict(row):
-    if row is None:
-        return None
-    return dict(row)
+# ---- lists --------------------------------------------------------------
 
-
-def _rows_to_dicts(rows):
-    return [dict(r) for r in rows]
-
-
-def add_download(url, download_dir=None):
+def add_download(url, download_dir=None, **fields):
     conn = get_conn()
-    cur = conn.execute(
-        "INSERT INTO downloads (url, download_dir) VALUES (?, ?)",
-        (url, download_dir)
-    )
+    columns = {'url': url, 'download_dir': download_dir, 'created_at': now_iso(),
+               'updated_at': now_iso(), **fields}
+    if columns.get('position') is None:
+        columns['position'] = conn.execute(
+            'SELECT COALESCE(MAX(position), 0) + 1 FROM downloads').fetchone()[0]
+    names = ', '.join(columns)
+    marks = ', '.join('?' for _ in columns)
+    cur = conn.execute(f'INSERT INTO downloads ({names}) VALUES ({marks})', list(columns.values()))
     conn.commit()
+    _bump()
     return cur.lastrowid
 
 
 def get_download(download_id):
-    conn = get_conn()
-    row = conn.execute("SELECT * FROM downloads WHERE id = ?", (download_id,)).fetchone()
-    return _row_to_dict(row)
+    row = get_conn().execute('SELECT * FROM downloads WHERE id = ?', (download_id,)).fetchone()
+    return dict(row) if row else None
 
 
 def get_all_downloads():
-    conn = get_conn()
-    rows = conn.execute("SELECT * FROM downloads ORDER BY id ASC").fetchall()
-    return _rows_to_dicts(rows)
+    """Every list in queue order, with aggregates over its video rows."""
+    rows = get_conn().execute("""
+        SELECT d.*,
+               COALESCE(v.listed_total, 0) AS v_total,
+               COALESCE(v.done, 0)         AS v_done,
+               COALESCE(v.preserved, 0)    AS v_preserved,
+               COALESCE(v.bytes, 0)        AS size_bytes,
+               COALESCE(v.seconds, 0)      AS duration_seconds
+        FROM downloads d
+        LEFT JOIN (
+            SELECT download_id,
+                   SUM(listed) AS listed_total,
+                   SUM(CASE WHEN listed = 1 AND status = 'done' THEN 1 ELSE 0 END) AS done,
+                   SUM(CASE WHEN listed = 0 AND status = 'done' THEN 1 ELSE 0 END) AS preserved,
+                   SUM(CASE WHEN status = 'done' THEN COALESCE(filesize, 0) ELSE 0 END) AS bytes,
+                   SUM(CASE WHEN listed = 1 THEN COALESCE(duration, 0) ELSE 0 END) AS seconds
+            FROM videos GROUP BY download_id
+        ) v ON v.download_id = d.id
+        ORDER BY d.position ASC, d.id ASC
+    """).fetchall()
+    return [dict(r) for r in rows]
 
 
 def update_download(download_id, **kwargs):
     if not kwargs:
         return
-    kwargs['updated_at'] = datetime.utcnow().isoformat()
-    sets = ', '.join(f"{k} = ?" for k in kwargs)
-    vals = list(kwargs.values()) + [download_id]
+    kwargs['updated_at'] = now_iso()
+    sets = ', '.join(f'{k} = ?' for k in kwargs)
     conn = get_conn()
-    conn.execute(f"UPDATE downloads SET {sets} WHERE id = ?", vals)
+    conn.execute(f'UPDATE downloads SET {sets} WHERE id = ?', [*kwargs.values(), download_id])
     conn.commit()
-
-
-def increment_download(download_id, **kwargs):
-    """Atomically increment integer columns (e.g. completed_videos=1).
-
-    Using a single UPDATE ... SET col = col + ? avoids the read-modify-write
-    race that corrupted counts when progress hooks fired concurrently.
-    Returns the updated row as a dict.
-    """
-    if not kwargs:
-        return get_download(download_id)
-    sets = ', '.join(f"{k} = {k} + ?" for k in kwargs)
-    vals = list(kwargs.values())
-    conn = get_conn()
-    conn.execute(
-        f"UPDATE downloads SET {sets}, updated_at = ? WHERE id = ?",
-        vals + [datetime.utcnow().isoformat(), download_id]
-    )
-    conn.commit()
-    return get_download(download_id)
+    _bump()
 
 
 def reset_progress_counters(download_id, **extra):
-    """Reset per-pass counters so a restarted/re-checked item counts fresh.
-
-    Keeps the download row but zeroes the counts that describe a single pass
-    over the queue item. ``extra`` lets callers also set other columns
-    (status, retry_count, error_message, ...) in the same write.
-    """
-    update_download(
-        download_id,
-        completed_videos=0,
-        failed_videos=0,
-        archived_videos=0,
-        current_video=None,
-        current_speed=None,
-        current_eta=None,
-        **extra
-    )
+    """Zero the counters that describe a single pass; ``extra`` sets other
+    columns (status, retry_count, ...) in the same write."""
+    update_download(download_id, completed_videos=0, failed_videos=0, archived_videos=0,
+                    current_video=None, current_speed=None, current_eta=None, **extra)
 
 
 def delete_download(download_id):
     conn = get_conn()
-    conn.execute("DELETE FROM downloads WHERE id = ?", (download_id,))
-    conn.execute("DELETE FROM log_entries WHERE download_id = ?", (download_id,))
+    conn.execute('DELETE FROM downloads WHERE id = ?', (download_id,))
+    conn.execute('DELETE FROM videos WHERE download_id = ?', (download_id,))
+    conn.execute('DELETE FROM log_entries WHERE download_id = ?', (download_id,))
     conn.commit()
+    _bump()
 
 
 def set_status(download_id, status, **extra):
@@ -188,81 +249,195 @@ def set_status(download_id, status, **extra):
 
 
 def get_downloads_by_status(status):
-    conn = get_conn()
-    rows = conn.execute(
-        "SELECT * FROM downloads WHERE status = ? ORDER BY id ASC", (status,)
-    ).fetchall()
-    return _rows_to_dicts(rows)
+    rows = get_conn().execute(
+        'SELECT * FROM downloads WHERE status = ? ORDER BY position ASC, id ASC', (status,)).fetchall()
+    return [dict(r) for r in rows]
 
+
+def next_runnable():
+    """Queued lists that are not being skipped, in queue order."""
+    return [d for d in get_downloads_by_status('queued') if not d['skip']]
+
+
+def reorder(ordered_ids):
+    """Persist a complete queue order."""
+    conn = get_conn()
+    conn.executemany('UPDATE downloads SET position = ? WHERE id = ?',
+                     [(i, did) for i, did in enumerate(ordered_ids, 1)])
+    conn.commit()
+    _bump()
+
+
+# ---- videos -------------------------------------------------------------
+
+def get_videos(download_id):
+    rows = get_conn().execute(
+        'SELECT * FROM videos WHERE download_id = ? ORDER BY listed DESC, position ASC, id ASC',
+        (download_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def sync_videos(download_id, entries):
+    """Merge a fresh scan of the playlist into the video table.
+
+    ``entries`` are dicts with video_key/position/title/url/... Existing rows keep
+    their downloaded state. Videos that vanished from the playlist are dropped
+    unless we already archived them, in which case they are kept as unlisted.
+    """
+    conn = get_conn()
+    keys = set()
+    for e in entries:
+        if e['video_key'] in keys:
+            continue
+        keys.add(e['video_key'])
+        conn.execute("""
+            INSERT INTO videos (download_id, position, video_key, extractor, title, url, duration, folder, status)
+            VALUES (:download_id, :position, :video_key, :extractor, :title, :url, :duration, :folder, :status)
+            ON CONFLICT (download_id, video_key) DO UPDATE SET
+                position = excluded.position, listed = 1,
+                extractor = COALESCE(excluded.extractor, extractor),
+                title = COALESCE(excluded.title, title),
+                url = COALESCE(excluded.url, url),
+                duration = COALESCE(excluded.duration, duration),
+                folder = COALESCE(excluded.folder, folder),
+                error = CASE WHEN videos.status = 'done' THEN videos.error ELSE NULL END,
+                status = CASE WHEN videos.status = 'done' THEN 'done' ELSE excluded.status END
+        """, {'download_id': download_id, 'extractor': None, 'title': None, 'url': None,
+              'duration': None, 'folder': None, 'status': 'pending', **e})
+    for row in conn.execute('SELECT id, video_key, status FROM videos WHERE download_id = ?',
+                            (download_id,)).fetchall():
+        if row['video_key'] in keys:
+            continue
+        if row['status'] == 'done':
+            conn.execute('UPDATE videos SET listed = 0 WHERE id = ?', (row['id'],))
+        else:
+            conn.execute('DELETE FROM videos WHERE id = ?', (row['id'],))
+    conn.commit()
+    _bump()
+
+
+def clear_new(download_id):
+    conn = get_conn()
+    conn.execute('UPDATE videos SET is_new = 0 WHERE download_id = ?', (download_id,))
+    conn.commit()
+
+
+def update_video(video_row_id, **kwargs):
+    if not kwargs:
+        return
+    sets = ', '.join(f'{k} = ?' for k in kwargs)
+    conn = get_conn()
+    conn.execute(f'UPDATE videos SET {sets} WHERE id = ?', [*kwargs.values(), video_row_id])
+    conn.commit()
+    _bump()
+
+
+def update_videos(rows):
+    """Bulk version of update_video: an iterable of (row_id, {column: value})."""
+    conn = get_conn()
+    for row_id, values in rows:
+        sets = ', '.join(f'{k} = ?' for k in values)
+        conn.execute(f'UPDATE videos SET {sets} WHERE id = ?', [*values.values(), row_id])
+    conn.commit()
+    _bump()
+
+
+def insert_video(download_id, **fields):
+    conn = get_conn()
+    fields = {'download_id': download_id, **fields}
+    names = ', '.join(fields)
+    marks = ', '.join('?' for _ in fields)
+    cur = conn.execute(f'INSERT OR IGNORE INTO videos ({names}) VALUES ({marks})', list(fields.values()))
+    conn.commit()
+    _bump()
+    return cur.lastrowid
+
+
+def refresh_counts(download_id):
+    """Recompute a list's counters from its video rows (the source of truth)."""
+    conn = get_conn()
+    row = conn.execute("""
+        SELECT SUM(listed) AS total,
+               SUM(CASE WHEN status = 'done' AND is_new = 1 AND listed = 1 THEN 1 ELSE 0 END) AS fresh,
+               SUM(CASE WHEN status = 'done' AND is_new = 0 AND listed = 1 THEN 1 ELSE 0 END) AS kept,
+               SUM(CASE WHEN status = 'failed' AND listed = 1 THEN 1 ELSE 0 END) AS failed,
+               SUM(CASE WHEN status = 'unavailable' AND listed = 1 THEN 1 ELSE 0 END) AS unavailable
+        FROM videos WHERE download_id = ?
+    """, (download_id,)).fetchone()
+    if row['total'] is None:
+        return
+    update_download(download_id, total_videos=row['total'], completed_videos=row['fresh'],
+                    archived_videos=row['kept'], failed_videos=row['failed'],
+                    unavailable_videos=row['unavailable'])
+
+
+# ---- logs ---------------------------------------------------------------
 
 def add_log(download_id, level, message):
     conn = get_conn()
-    conn.execute(
-        "INSERT INTO log_entries (download_id, level, message) VALUES (?, ?, ?)",
-        (download_id, level, message)
-    )
+    conn.execute('INSERT INTO log_entries (download_id, level, message, created_at) VALUES (?, ?, ?, ?)',
+                 (download_id, level, message, now_iso()))
+    if next(_log_writes) % _PRUNE_EVERY == 0:
+        _prune_logs(conn)
+    conn.commit()
+
+
+def _prune_logs(conn):
+    conn.execute('DELETE FROM log_entries WHERE id <= (SELECT MAX(id) FROM log_entries) - ?',
+                 (MAX_LOG_ROWS,))
     conn.commit()
 
 
 def get_recent_logs(limit=200, download_id=None):
-    conn = get_conn()
-    if download_id:
-        rows = conn.execute(
-            "SELECT * FROM log_entries WHERE download_id = ? ORDER BY id DESC LIMIT ?",
-            (download_id, limit)
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            "SELECT * FROM log_entries ORDER BY id DESC LIMIT ?", (limit,)
-        ).fetchall()
-    return _rows_to_dicts(rows)
+    where, args = ('WHERE download_id = ? ', [download_id]) if download_id else ('', [])
+    rows = get_conn().execute(
+        f'SELECT * FROM log_entries {where}ORDER BY id DESC LIMIT ?', [*args, limit]).fetchall()
+    return [dict(r) for r in rows]
 
+
+# ---- settings -----------------------------------------------------------
 
 def get_config(key, default=None):
-    conn = get_conn()
-    row = conn.execute("SELECT value FROM app_config WHERE key = ?", (key,)).fetchone()
-    if row:
-        return row['value']
-    return default
+    row = get_conn().execute('SELECT value FROM app_config WHERE key = ?', (key,)).fetchone()
+    return row['value'] if row else default
 
 
 def set_config(key, value):
     conn = get_conn()
-    conn.execute(
-        "INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)",
-        (key, str(value))
-    )
+    conn.execute('INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)', (key, str(value)))
     conn.commit()
+    _bump()
 
 
 def get_all_config():
-    conn = get_conn()
-    rows = conn.execute("SELECT * FROM app_config").fetchall()
-    return {row['key']: row['value'] for row in rows}
+    return {r['key']: r['value'] for r in get_conn().execute('SELECT * FROM app_config')}
 
+
+# ---- totals -------------------------------------------------------------
 
 def get_stats():
+    """Queue-wide totals. Skipped lists are counted apart from their status."""
     conn = get_conn()
-    row = conn.execute("""
+    stats = dict(conn.execute("""
         SELECT
-            COUNT(*) as total,
-            SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) as queued,
-            SUM(CASE WHEN status = 'downloading' THEN 1 ELSE 0 END) as downloading,
-            SUM(CASE WHEN status = 'extracting' THEN 1 ELSE 0 END) as extracting,
-            SUM(CASE WHEN status = 'paused' THEN 1 ELSE 0 END) as paused,
-            SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) as completed,
-            SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed,
-            SUM(CASE WHEN status = 'rate_limited' THEN 1 ELSE 0 END) as rate_limited,
-            SUM(completed_videos) as total_completed_videos,
-            SUM(failed_videos) as total_failed_videos,
-            SUM(archived_videos) as total_archived_videos,
-            SUM(total_videos) as total_videos_all,
-            SUM(recheck_count) as total_rechecks
+            COUNT(*) AS total,
+            SUM(skip) AS skipped,
+            SUM(CASE WHEN skip = 0 AND status = 'queued' THEN 1 ELSE 0 END) AS queued,
+            SUM(CASE WHEN status = 'downloading' THEN 1 ELSE 0 END) AS downloading,
+            SUM(CASE WHEN status = 'extracting' THEN 1 ELSE 0 END) AS extracting,
+            SUM(CASE WHEN skip = 0 AND status = 'paused' THEN 1 ELSE 0 END) AS paused,
+            SUM(CASE WHEN skip = 0 AND status = 'completed' THEN 1 ELSE 0 END) AS completed,
+            SUM(CASE WHEN skip = 0 AND status = 'failed' THEN 1 ELSE 0 END) AS failed,
+            SUM(CASE WHEN skip = 0 AND status = 'rate_limited' THEN 1 ELSE 0 END) AS rate_limited,
+            SUM(completed_videos) AS total_completed_videos,
+            SUM(failed_videos) AS total_failed_videos,
+            SUM(archived_videos) AS total_archived_videos,
+            SUM(total_videos) AS total_videos_all,
+            SUM(recheck_count) AS total_rechecks
         FROM downloads
-    """).fetchone()
-    stats = _row_to_dict(row)
-    # COUNT/SUM over an empty table yields NULLs; normalise to 0 for the UI.
-    for key, value in list(stats.items()):
-        if value is None:
-            stats[key] = 0
-    return stats
+    """).fetchone())
+    stats.update(dict(conn.execute("""
+        SELECT COUNT(*) AS files, SUM(COALESCE(filesize, 0)) AS bytes FROM videos WHERE status = 'done'
+    """).fetchone()))
+    # SUM over an empty table yields NULL; normalise to 0 for the UI.
+    return {k: v or 0 for k, v in stats.items()}

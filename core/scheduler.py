@@ -1,44 +1,36 @@
-import time
+"""Daily re-check of every list at a fixed local time."""
+
 import threading
 from datetime import datetime
 
+import config
+
 
 class DownloadScheduler:
-    def __init__(self, download_manager, db, config):
-        self.manager = download_manager
-        self.db = db
-        self.config = config
-        self._scheduler_thread = None
-        self._running = False
+    def __init__(self, manager, now=datetime.now):
+        self._manager = manager
+        self._now = now
+        self._stop = threading.Event()
+        self._last_fired = None
 
     def start(self):
-        self._running = True
-        self._scheduler_thread = threading.Thread(target=self._loop, daemon=True)
-        self._scheduler_thread.start()
+        threading.Thread(target=self._loop, daemon=True, name='scheduler').start()
 
     def stop(self):
-        self._running = False
+        self._stop.set()
 
     def _loop(self):
-        while self._running:
-            try:
-                cfg = self.config.load_config()
-                if cfg.get('scheduled_restart_enabled') == 'true':
-                    hour = int(cfg.get('scheduled_restart_hour', 3))
-                    minute = int(cfg.get('scheduled_restart_minute', 0))
-                    now = datetime.utcnow()
-                    if now.hour == hour and now.minute == minute:
-                        self._do_scheduled_restart()
-                        time.sleep(60)
-            except Exception:
-                pass
-            time.sleep(30)
+        while not self._stop.wait(20):
+            self.tick()
 
-    def _do_scheduled_restart(self):
-        # Re-queue the whole archive from the top for a fresh nightly pass.
-        # (Previously this called manager.resume_all(), which did not exist and
-        # raised AttributeError, so scheduled restarts silently never ran.)
-        try:
-            self.manager.scheduled_restart()
-        except Exception:
-            pass
+    def tick(self):
+        """Fire at most once per day, during the configured minute."""
+        cfg, now = self._manager.config, self._now()
+        due = (int(cfg.get('scheduled_restart_hour', 3)), int(cfg.get('scheduled_restart_minute', 0)))
+        if not config.is_true(cfg.get('scheduled_restart_enabled')) or (now.hour, now.minute) != due:
+            return False
+        if self._last_fired == now.date():
+            return False
+        self._last_fired = now.date()
+        self._manager.recheck_all()
+        return True

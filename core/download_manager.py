@@ -1,317 +1,402 @@
+"""Runs the queue: decides what downloads next and carries out the UI's commands."""
+
+import os
 import threading
 import time
-from datetime import datetime
+
+import config
+from core import local_library
+from core.download_worker import DownloadWorker
 from core.engine_manager import EngineManager
 from core.error_handler import ErrorHandler
 from core.proxy_manager import ProxyManager
-from core.download_worker import DownloadWorker
 
-# Statuses that mean an item is still "in play" and should block the
-# everything-is-done restart sweep.
-ACTIVE_STATUSES = ('queued', 'downloading', 'extracting', 'paused', 'rate_limited')
+RUNNING = ('extracting', 'downloading')
+FINISHED = ('completed', 'failed')
+# Settings that shape a run. Changing one restarts lists that are running, because
+# with long pauses between videos a run can otherwise go on for days unchanged.
+RUN_SETTINGS = ('args', 'download_dir', 'subfolder', 'archive')
+GLOBAL_RUN_SETTINGS = ('cookies_file', 'output_dir', 'filename_template', 'archive_enabled')
+
+
+class NotFound(LookupError):
+    """There is no list with that id."""
 
 
 class DownloadManager:
-    def __init__(self, db, config, log_callback=None):
+    def __init__(self, db, cfg, log_callback=None):
         self.db = db
-        self.config = config
+        self.config = cfg
         self.log_callback = log_callback
-        self.engine_manager = EngineManager()
-        self.proxy_manager = ProxyManager(config=config, log_callback=log_callback)
-        self.error_handler = ErrorHandler(db, log_callback, proxy_manager=self.proxy_manager)
+        self.on_change = lambda: None  # told about changes that don't touch the database
+        self.engine = EngineManager(config.APP_NAME, config.APP_VERSION, log=self._emit, on_change=self._engine_changed)
+        self.proxies = ProxyManager(config=cfg, log_callback=self._emit)
+        self.errors = ErrorHandler(db, self._log)
         self._workers = {}
-        self._workers_lock = threading.Lock()
-        self._dispatcher_thread = None
-        self._dispatcher_running = False
-        # Timestamp (monotonic) at which the queue first became fully idle, used
-        # to schedule the non-blocking "restart from the top" sweep.
+        # Serialises commands (pause, skip, remove, ...) with starting new work.
+        self._lock = threading.RLock()
+        self._wake = threading.Event()
+        self._running = False
         self._idle_since = None
+        self._waiting_for_engine = False
 
-    def _get_max_concurrent(self):
-        try:
-            return max(1, int(self.config.get('max_concurrent', 1)))
-        except (TypeError, ValueError):
-            return 1
+    # ---- lifecycle -----------------------------------------------------------
+    def start(self):
+        if self._running:
+            return
+        self._running = True
+        self._recover_interrupted()
+        self.engine.start(auto_install=config.is_true(self.config.get('engine_auto_install')),
+                          update=config.is_true(self.config.get('engine_update_on_start')))
+        threading.Thread(target=self._dispatch_loop, daemon=True, name='dispatcher').start()
 
-    def _get_restart_delay(self):
-        try:
-            return max(0, int(self.config.get('restart_delay', 300)))
-        except (TypeError, ValueError):
-            return 300
+    def shutdown(self):
+        """Stop everything; interrupted lists carry on at the next start."""
+        self._running = False
+        self._wake.set()
+        for download_id in list(self._workers):
+            self._stop_worker(download_id)
+        self.engine.cancel_update()
+        self.proxies.stop()
 
     def update_config(self, cfg):
-        """Apply a freshly-saved config to the manager and subsystems."""
-        self.config = cfg
-        self.proxy_manager.configure(cfg)
+        """Apply freshly saved settings."""
+        with self._lock:
+            before, self.config = self.config, cfg
+            self.proxies.configure(cfg)
+            affects_all = any(before.get(k) != cfg.get(k) for k in GLOBAL_RUN_SETTINGS)
+            new_defaults = before.get('default_args') != cfg.get('default_args')
+            for download_id in list(self._workers):
+                if affects_all or (new_defaults and self._get(download_id)['args'] is None):
+                    self._restart_worker(download_id)
+        self._wake.set()
 
-    def recover_orphans(self):
-        """Re-queue items left mid-flight by a previous run/crash.
-
-        At startup no workers exist yet, so any row still marked 'downloading'
-        or 'extracting' is an orphan (e.g. the process was killed). Put it back
-        to 'queued' so it resumes instead of sitting stuck forever.
-        """
-        recovered = 0
-        for entry in self.db.get_all_downloads():
-            if entry['status'] in ('downloading', 'extracting'):
+    def _recover_interrupted(self):
+        interrupted = [d for d in self.db.get_all_downloads() if d['status'] in RUNNING]
+        for entry in interrupted:
+            self.db.set_status(entry['id'], 'queued')
+        for entry in self.db.get_downloads_by_status('rate_limited'):
+            if not entry['retry_at']:  # written by a version that kept timers in memory
                 self.db.set_status(entry['id'], 'queued')
-                recovered += 1
-        if recovered:
-            self._log(None, 'info', f'Recovered {recovered} interrupted download(s) from a previous session.')
+        if interrupted:
+            self._log(None, 'info', f'Resuming {len(interrupted)} list(s) interrupted by the last shutdown')
 
-    def start_dispatcher(self):
-        if self._dispatcher_running:
-            return
-        self.recover_orphans()
-        self._dispatcher_running = True
-        self._dispatcher_thread = threading.Thread(target=self._dispatch_loop, daemon=True)
-        self._dispatcher_thread.start()
+    def _engine_changed(self):
+        self._wake.set()
+        self.on_change()
 
-    def _reap_workers(self):
-        """Drop references to finished worker threads so the map stays small."""
-        with self._workers_lock:
-            for did in [d for d, w in self._workers.items() if not w.is_alive()]:
-                self._workers.pop(did, None)
-
-    def _active_worker_count(self):
-        with self._workers_lock:
-            return sum(1 for w in self._workers.values() if w.is_alive())
-
+    # ---- dispatching -----------------------------------------------------------
     def _dispatch_loop(self):
-        while self._dispatcher_running:
+        self.engine.wait_until_detected()
+        last_error = None
+        while self._running:
             try:
-                self._reap_workers()
-                max_concurrent = self._get_max_concurrent()
-                active_count = self._active_worker_count()
+                self.tick()
+                last_error = None
+            except Exception as e:  # keep the queue alive, but say what happened (once)
+                if str(e) != last_error:
+                    last_error = str(e)
+                    self._log(None, 'error', f'Queue problem: {type(e).__name__}: {e}')
+            self._wake.wait(1)
+            self._wake.clear()
 
-                # Don't start new work while the engine is hot-swapping.
-                if not self.engine_manager.update_in_progress and active_count < max_concurrent:
-                    queued = self.db.get_downloads_by_status('queued')
-                    for entry in queued:
-                        if active_count >= max_concurrent:
-                            break
-                        self._start_worker(entry)
-                        active_count += 1
-
-                self._maybe_restart_when_idle(active_count)
-            except Exception:
-                pass
-            time.sleep(2)
-
-    def _maybe_restart_when_idle(self, active_count):
-        """Non-blocking "restart from the top" once the whole queue is done.
-
-        Unlike a blocking sleep, this lets newly-added URLs start immediately
-        and re-evaluates every tick, so a freshly added item resets the timer
-        instead of being stalled behind it.
-        """
-        all_downloads = self.db.get_all_downloads()
-        if not all_downloads:
-            self._idle_since = None
-            return
-
-        busy = active_count > 0 or any(d['status'] in ACTIVE_STATUSES for d in all_downloads)
-        if busy:
-            self._idle_since = None
-            return
-
-        delay = self._get_restart_delay()
-        now = time.monotonic()
-        if self._idle_since is None:
-            self._idle_since = now
-            self._log(None, 'info',
-                      f'All downloads complete. Re-checking the entire queue from the top in {delay}s...')
-            return
-
-        if now - self._idle_since >= delay:
-            self._requeue_all_for_recheck()
-            self._idle_since = None
-
-    def _requeue_all_for_recheck(self):
-        """Re-queue every finished item from the top for a fresh archive pass."""
-        requeued = 0
-        for entry in self.db.get_all_downloads():
-            if entry['status'] in ('completed', 'failed'):
-                self.db.reset_progress_counters(
-                    entry['id'],
-                    status='queued',
-                    retry_count=0,
-                    proxy_rotations=0,
-                    error_message=None,
-                    recheck_count=(entry.get('recheck_count') or 0) + 1,
-                    last_checked_at=datetime.utcnow().isoformat(),
-                )
-                requeued += 1
-        if requeued:
-            self._log(None, 'info',
-                      f'Re-queued {requeued} item(s) from the top for re-archive / recheck.')
-
-    def _start_worker(self, entry):
-        download_id = entry['id']
-        with self._workers_lock:
-            existing = self._workers.get(download_id)
-            if existing and existing.is_alive():
+    def tick(self):
+        """One round of queue-keeping."""
+        with self._lock:
+            for download_id in [i for i, w in self._workers.items() if not w.is_alive()]:
+                del self._workers[download_id]
+                self.on_change()
+            self._end_cooldowns()
+            if self.held:
+                self._idle_since = None
                 return
+            waiting = self.db.next_runnable()
+            if waiting and not self.engine.ready:
+                if not self._waiting_for_engine:
+                    self._waiting_for_engine = True
+                    self._log(None, 'warning', 'Downloads start as soon as yt-dlp is installed (see the ENGINE panel)')
+                return
+            self._waiting_for_engine = False
+            free = int(self.config.get('max_concurrent', 1)) - len(self._workers)
+            for entry in [d for d in waiting if d['id'] not in self._workers][:max(free, 0)]:
+                self._start_worker(entry['id'])
+            self._recheck_when_idle()
 
-            worker = DownloadWorker(
-                entry=entry,
-                config=self.config,
-                engine_manager=self.engine_manager,
-                error_handler=self.error_handler,
-                proxy_manager=self.proxy_manager,
-                db=self.db,
-                log_callback=self.log_callback,
-            )
-            self._workers[download_id] = worker
+    def _end_cooldowns(self):
+        now = self.db.now_iso()
+        for entry in self.db.get_downloads_by_status('rate_limited'):
+            if not entry['skip'] and (entry['retry_at'] or '') <= now:
+                self.db.set_status(entry['id'], 'queued', error_message=None, retry_at=None)
+                self._log(entry['id'], 'info', 'Cool-down over, back in the queue')
 
-        # Claim the item before the thread spins up so the dispatcher does not
-        # pick the same queued row again on its next tick (fixes a race where
-        # the worker's own status write lagged a loop iteration).
-        self.db.set_status(download_id, 'extracting')
+    def _start_worker(self, download_id):
+        worker = DownloadWorker(download_id, dict(self.config), self.engine, self.proxies, self.errors,
+                                self.db, self._log)
+        self._workers[download_id] = worker
+        self.db.set_status(download_id, 'extracting', error_message=None)
         worker.start()
 
-    def add_download(self, url, download_dir=None):
-        download_id = self.db.add_download(url, download_dir)
-        # A new item resets the idle restart timer so it starts promptly.
+    def _stop_worker(self, download_id, status='queued'):
+        """End a list's run, wait for it, and leave the list with ``status``.
+
+        Returns True if that cut a run short; a list that had just finished by
+        itself keeps the outcome it reached.
+        """
+        worker = self._workers.pop(download_id, None)
+        if worker:
+            worker.stop()
+            worker.join(20)
+        entry = self.db.get_download(download_id)
+        if entry and entry['status'] in RUNNING:
+            self.db.set_status(download_id, status)
+            return True
+        return False
+
+    def _restart_worker(self, download_id):
+        if self._stop_worker(download_id):
+            self._log(download_id, 'info', 'Settings changed: starting over with the new ones (nothing is lost)')
+            self._start_worker(download_id)
+
+    # ---- automatic re-checks ------------------------------------------------------
+    def _recheck_when_idle(self):
+        """Once nothing is left to do, count down and go over every list again."""
+        lists = [d for d in self.db.get_all_downloads() if not d['skip']]
+        candidates = [d for d in lists if d['status'] in FINISHED and d['recheck']]
+        busy = self._workers or any(d['status'] in ('queued', 'rate_limited', *RUNNING) for d in lists)
+        if busy or not candidates or not config.is_true(self.config.get('auto_recheck')):
+            self._idle_since = None
+            return
+        delay = int(self.config.get('restart_delay', 300))
+        if self._idle_since is None:
+            self._idle_since = time.time()
+            self._log(None, 'info', f'All lists are up to date. Checking them again in {_duration(delay)}')
+            self.on_change()
+        elif time.time() - self._idle_since >= delay:
+            self._requeue(candidates)
+
+    @property
+    def next_recheck_at(self):
+        """Epoch seconds of the next automatic re-check, or None if none is counting down."""
+        if self._idle_since is None:
+            return None
+        return self._idle_since + int(self.config.get('restart_delay', 300))
+
+    def _requeue(self, entries):
+        for entry in entries:
+            self._queue_fresh(entry['id'], again=True)
         self._idle_since = None
-        self._log(download_id, 'info', f'Added to queue: {url}')
+        if entries:
+            self._log(None, 'info', f'Checking {len(entries)} list(s) for new videos')
+        return len(entries)
+
+    def recheck_all(self):
+        """Go over every finished list now. Returns how many were queued."""
+        with self._lock:
+            return self._requeue([d for d in self.db.get_all_downloads()
+                                  if d['status'] in FINISHED and not d['skip']])
+
+    # ---- commands for one list ------------------------------------------------------
+    def _get(self, download_id):
+        entry = self.db.get_download(download_id)
+        if not entry:
+            raise NotFound(download_id)
+        return entry
+
+    def add_download(self, url, download_dir=None, top=False, **fields):
+        with self._lock:
+            download_id = self.db.add_download(url, download_dir, **fields)
+            if top:
+                self.move(download_id, 'top')
+            self._idle_since = None
+        self._log(download_id, 'info', f'Added {url}')
+        self._wake.set()
         return download_id
 
-    def pause_download(self, download_id):
-        with self._workers_lock:
-            worker = self._workers.get(download_id)
-            if worker and worker.is_alive():
-                worker.pause()
+    def update_settings(self, download_id, **fields):
+        """Change a list's settings."""
+        with self._lock:
+            entry = self._get(download_id)
+            if 'url' in fields and fields['url'] != entry['url']:
+                # A different address is a different list: what we knew no longer applies.
+                self._stop_worker(download_id)
+                self.db.sync_videos(download_id, [])
+                fields.update(title=None, kind=None, total_videos=0, status='queued',
+                              error_message=None, retry_at=None)
+                self.db.reset_progress_counters(download_id)
+            self.db.update_download(download_id, **fields)
+            if download_id in self._workers and any(fields.get(k, entry[k]) != entry[k] for k in RUN_SETTINGS):
+                self._restart_worker(download_id)
+        self._wake.set()
 
-        self.db.set_status(download_id, 'paused')
-        self.error_handler.cancel_retry(download_id)
-        self._log(download_id, 'info', 'Download paused')
+    def pause(self, download_id):
+        with self._lock:
+            self._get(download_id)
+            stopped = self._stop_worker(download_id, 'paused')
+            if stopped or self._get(download_id)['status'] in ('queued', 'rate_limited'):
+                self.db.set_status(download_id, 'paused', retry_at=None)
+                self._log(download_id, 'info', 'Paused')
+        self._wake.set()
 
-    def resume_download(self, download_id):
-        entry = self.db.get_download(download_id)
-        if not entry:
-            return
+    def resume(self, download_id):
+        with self._lock:
+            entry = self._get(download_id)
+            if entry['status'] in ('paused', 'failed', 'rate_limited'):
+                self._queue_fresh(download_id)
+                self._log(download_id, 'info', 'Back in the queue')
 
-        if entry['status'] in ('paused', 'failed', 'rate_limited'):
-            with self._workers_lock:
-                worker = self._workers.get(download_id)
-                alive = worker and worker.is_alive()
-            if alive:
-                worker.resume()
-                self.db.set_status(download_id, 'downloading')
-                self._log(download_id, 'info', 'Download resumed')
-            else:
-                self.db.set_status(download_id, 'queued', error_message=None)
-                self._log(download_id, 'info', 'Re-queued for download')
+    def recheck(self, download_id):
+        """Run a list again from the top (also used to retry a failed one)."""
+        with self._lock:
+            entry = self._get(download_id)
+            self._stop_worker(download_id)
+            self._queue_fresh(download_id, again=entry['status'] in FINISHED)
+            self._log(download_id, 'info', 'Queued for another check')
 
-        self.error_handler.cancel_retry(download_id)
+    def run_now(self, download_id):
+        """Put a list first and start it, sending a running one back to the queue if needed."""
+        with self._lock:
+            entry = self._get(download_id)
+            self.move(download_id, 'top')
+            if entry['skip']:
+                self.db.update_download(download_id, skip=0)
+            if entry['status'] not in RUNNING:
+                self._stop_worker(download_id)  # one that just finished may still be winding down
+                self._queue_fresh(download_id)
+                if self.held:
+                    self.set_held(False)
+                if len(self._workers) >= int(self.config.get('max_concurrent', 1)):
+                    order = [d['id'] for d in self.db.get_all_downloads()]
+                    yielding = max(self._workers, key=order.index)
+                    self._stop_worker(yielding)
+                    self._log(yielding, 'info', 'Made way for another list; continues afterwards')
+            self._log(download_id, 'info', 'Moved to the front')
+        self._wake.set()
+
+    def set_skip(self, download_id, skip):
+        """Skipped lists are passed over until switched back on."""
+        with self._lock:
+            entry = self._get(download_id)
+            if bool(entry['skip']) == bool(skip):
+                return
+            self.db.update_download(download_id, skip=int(bool(skip)))
+            if skip:
+                self._stop_worker(download_id)
+            self._idle_since = None
+            self._log(download_id, 'info', 'Skipped until switched back on' if skip else 'No longer skipped')
+        self._wake.set()
 
     def remove_download(self, download_id):
-        """Stop any worker and delete the item from the queue + its logs.
+        """Forget a list. Its downloaded files and the archive stay on disk, so adding
+        the same list again picks up where it left off."""
+        with self._lock:
+            entry = self._get(download_id)
+            self._stop_worker(download_id)
+            self.db.delete_download(download_id)
+            self._log(None, 'info', f'Removed "{entry["name"] or entry["title"] or entry["url"]}" '
+                                    f'(downloaded files were kept)')
+        self._wake.set()
 
-        IMPORTANT: removing a playlist only drops its *queue row* and logs. The
-        downloaded video files and the yt-dlp archive (``.archive.txt``) are
-        deliberately left untouched on disk, so:
-          * the user never loses videos they already downloaded, and
-          * if the same playlist is added again, the already-downloaded videos
-            are detected (by title -- see DownloadWorker's match_filter) and
-            skipped instead of being fetched a second time.
+    def move(self, download_id, where):
+        """Change queue order; ``where`` is up, down, top, bottom or a zero-based index."""
+        with self._lock:
+            self._get(download_id)
+            order = [d['id'] for d in self.db.get_all_downloads()]
+            at = order.index(download_id)
+            order.pop(at)
+            target = {'up': at - 1, 'down': at + 1, 'top': 0, 'bottom': len(order)}.get(where, where)
+            order.insert(min(max(int(target), 0), len(order)), download_id)
+            self.db.reorder(order)
 
-        We also intentionally do *not* sweep ``*.part`` files from the shared
-        output directory here -- doing so previously deleted the partial files
-        of *other* concurrent downloads. yt-dlp safely resumes from leftover
-        .part files, so they are harmless to leave behind.
-        """
-        with self._workers_lock:
-            worker = self._workers.get(download_id)
-        if worker and worker.is_alive():
-            worker.stop()
-            worker.join(timeout=5)
-        with self._workers_lock:
-            self._workers.pop(download_id, None)
-
-        self.error_handler.cancel_retry(download_id)
-        self.db.delete_download(download_id)
-        self._log(None, 'info', f'Removed item #{download_id} from the queue')
-
-    def retry_download(self, download_id):
-        entry = self.db.get_download(download_id)
-        if not entry:
-            return
-
-        # Stop a lingering worker before re-queuing so we start clean.
-        with self._workers_lock:
-            worker = self._workers.get(download_id)
-        if worker and worker.is_alive():
-            worker.stop()
-            worker.join(timeout=5)
-        with self._workers_lock:
-            self._workers.pop(download_id, None)
-
-        # Reset the per-pass counters so the retried attempt counts from zero
-        # rather than carrying over a stale completed/failed/archived tally.
-        self.db.reset_progress_counters(
-            download_id,
-            status='queued',
-            retry_count=0,
-            proxy_rotations=0,
-            error_message=None,
-        )
+    def _queue_fresh(self, download_id, again=False):
+        """Back into the queue with a clean slate. ``again`` counts it as another check."""
+        fields = dict(status='queued', retry_count=0, proxy_rotations=0, error_message=None, retry_at=None)
+        if again:
+            fields['recheck_count'] = (self._get(download_id)['recheck_count'] or 0) + 1
+        self.db.update_download(download_id, **fields)
         self._idle_since = None
-        self._log(download_id, 'info', 'Retrying download (counters reset)')
+        self._wake.set()
 
-    def pause_all(self):
-        for entry in self.db.get_all_downloads():
-            if entry['status'] in ('downloading', 'extracting', 'queued'):
-                self.pause_download(entry['id'])
+    # ---- commands for the whole queue -------------------------------------------------
+    @property
+    def held(self):
+        return config.is_true(self.config.get('queue_held'))
 
-    def resume_all(self):
-        resumed = 0
-        for entry in self.db.get_all_downloads():
-            if entry['status'] in ('paused', 'failed', 'rate_limited'):
-                self.resume_download(entry['id'])
-                resumed += 1
-        if resumed:
-            self._log(None, 'info', f'Resumed {resumed} item(s)')
-
-    def resume_first(self):
-        for entry in self.db.get_all_downloads():
-            if entry['status'] in ('paused', 'failed', 'rate_limited'):
-                self.resume_download(entry['id'])
-                self._log(entry['id'], 'info', 'Resumed as next in queue')
+    def set_held(self, held):
+        """Hold or release the whole queue. Holding stops running lists at once."""
+        with self._lock:
+            if self.held == bool(held):
                 return
+            value = 'true' if held else 'false'
+            self.db.set_config('queue_held', value)
+            self.config = {**self.config, 'queue_held': value}
+            if held:
+                for download_id in list(self._workers):
+                    self._stop_worker(download_id)
+            self._log(None, 'info', 'Queue on hold' if held else 'Queue released')
+        self._wake.set()
+        self.on_change()
 
-    def restart_all(self):
-        """Manually restart the whole queue from the top (re-archive pass)."""
-        self._requeue_all_for_recheck()
-        self._idle_since = None
-
-    def scheduled_restart(self):
-        self._log(None, 'info', 'Scheduled restart: re-queuing the entire archive from the top.')
-        self._requeue_all_for_recheck()
-        self._idle_since = None
-
-    def trigger_engine_update(self):
-        def _do_update():
-            success, msg = self.engine_manager.trigger_update(log_callback=self.log_callback)
-            if success:
-                self._restart_workers_after_update()
-
-        thread = threading.Thread(target=_do_update, daemon=True)
-        thread.start()
-        return True, "Update started"
-
-    def _restart_workers_after_update(self):
+    # ---- what the UI shows --------------------------------------------------------------
+    def snapshot(self):
+        """Every list, described for the UI, in queue order."""
+        rank = 0
+        out = []
         for entry in self.db.get_all_downloads():
-            if entry['status'] in ('paused', 'downloading', 'extracting'):
-                self.db.set_status(entry['id'], 'queued')
+            item = self.describe(entry)
+            if entry['status'] == 'queued' and not entry['skip']:
+                rank += 1
+                item['queue_rank'] = rank
+            out.append(item)
+        return out
+
+    def describe(self, entry):
+        cfg = self.config
+        scanned = entry.get('v_total', 0) > 0
+        done = entry['v_done'] if scanned else (entry['completed_videos'] or 0) + (entry['archived_videos'] or 0)
+        folder = config.base_dir(entry, cfg)
+        if config.uses_playlist_subfolder(entry) and entry['kind'] != 'channel' and entry['title']:
+            folder = os.path.join(folder, local_library.sanitize_segment(entry['title']))
+        return {
+            'id': entry['id'], 'url': entry['url'], 'name': entry['name'], 'title': entry['title'],
+            'label': entry['name'] or entry['title'] or entry['url'], 'kind': entry['kind'],
+            'status': entry['status'], 'skip': bool(entry['skip']), 'queue_rank': None,
+            'args': config.effective_args(entry, cfg), 'args_custom': entry['args'] is not None,
+            'download_dir': entry['download_dir'], 'folder': folder, 'subfolder': entry['subfolder'],
+            'archive': entry['archive'], 'recheck': bool(entry['recheck']), 'max_retries': entry['max_retries'],
+            'total': entry['v_total'] if scanned else entry['total_videos'] or 0,
+            'done': done, 'new': entry['completed_videos'] or 0, 'failed': entry['failed_videos'] or 0,
+            'unavailable': entry['unavailable_videos'] or 0, 'preserved': entry.get('v_preserved', 0),
+            'size_bytes': entry.get('size_bytes', 0), 'duration_seconds': entry.get('duration_seconds', 0),
+            'last_run_at': entry['last_run_at'], 'last_download_at': entry['last_download_at'],
+            'created_at': entry['created_at'], 'recheck_count': entry['recheck_count'] or 0,
+            'retry_at': entry['retry_at'] if entry['status'] == 'rate_limited' else None,
+            'error': entry['error_message'],
+        }
+
+    def live(self):
+        """Second-by-second details of running lists, by id."""
+        return {download_id: worker.live for download_id, worker in list(self._workers.items())
+                if worker.is_alive()}
 
     def get_stats(self):
-        stats = self.db.get_stats()
-        stats['proxy'] = self.proxy_manager.status()
-        return stats
+        return {**self.db.get_stats(), 'held': self.held, 'next_recheck_at': self.next_recheck_at,
+                'engine_ready': self.engine.ready, 'proxy': self.proxies.status()}
 
-    def _log(self, download_id, level, message):
-        self.db.add_log(download_id, level, message)
+    # ---- logging ----------------------------------------------------------------------------
+    def _log(self, download_id, level, message, key=None):
+        """Log a line and remember it across restarts (progress lines excepted)."""
+        if key is None and level != 'debug':
+            self.db.add_log(download_id, level, message)
+        self._emit(download_id, level, message, key=key)
+
+    def _emit(self, download_id, level, message, key=None, channel='queue'):
         if self.log_callback:
-            self.log_callback(download_id, level, message)
+            self.log_callback(download_id, level, message, key=key, channel=channel)
+
+
+def _duration(seconds):
+    if seconds % 60 or seconds < 60:
+        return f'{seconds} seconds'
+    minutes = seconds // 60
+    return f'{minutes} minute{"s" if minutes != 1 else ""}'
+

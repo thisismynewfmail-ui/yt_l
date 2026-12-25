@@ -37,6 +37,7 @@ do these things to maximise the odds of a *working* proxy:
 import json
 import os
 import random
+import re
 import socket
 import threading
 import time
@@ -99,6 +100,8 @@ DEFAULT_SEED_PROXIES = [
 ]
 
 MODES = ('off', 'auto', 'always')
+# What yt-dlp can connect through.
+SCHEMES = ('http', 'https', 'socks4', 'socks4a', 'socks5', 'socks5h')
 
 # How many consecutive failures before a proxy is considered bad and skipped.
 FAIL_THRESHOLD = 2
@@ -125,24 +128,50 @@ GOOD_LIST_PATH = os.environ.get(
 
 
 def normalize_proxy(raw, default_scheme='http'):
-    """Return a canonical ``scheme://host:port`` string, or None if unparseable."""
-    if not raw:
-        return None
-    raw = raw.strip()
-    if not raw:
+    """Return a canonical ``scheme://[user:pass@]host:port``, or None if unparseable."""
+    raw = (raw or '').strip()
+    if not raw or raw.startswith('#'):
         return None
     if '://' not in raw:
         raw = f'{default_scheme}://{raw}'
-    parsed = urlparse(raw)
-    if not parsed.hostname or not parsed.port:
+    try:
+        parsed = urlparse(raw)
+        host, port = parsed.hostname, parsed.port
+    except ValueError:  # e.g. a port above 65535 in a scraped list
         return None
-    scheme = parsed.scheme or default_scheme
-    return f'{scheme}://{parsed.hostname}:{parsed.port}'
+    if not host or not port:
+        return None
+    if ':' in host:  # IPv6
+        host = f'[{host}]'
+    login = parsed.netloc.rpartition('@')[0]
+    return f'{parsed.scheme}://{login + "@" if login else ""}{host}:{port}'
+
+
+def split_proxies(text):
+    """The proxies in a text with one per line (or commas), and the parts that aren't one."""
+    proxies, wrong = [], []
+    for part in str(text or '').replace(',', '\n').splitlines():
+        part = part.strip()
+        if not part or part.startswith('#'):
+            continue
+        url = normalize_proxy(part)
+        if url and url.partition('://')[0] in SCHEMES:
+            if url not in proxies:
+                proxies.append(url)
+        else:
+            wrong.append(part)
+    return proxies, wrong
+
+
+def mask_proxy(url):
+    """A proxy address without its password, for logs and the UI."""
+    return re.sub(r'://[^/@]*@', '://***@', url or '') or None
 
 
 class ProxyManager:
     def __init__(self, config=None, log_callback=None, sources=None, good_list_path=None):
         self._lock = threading.RLock()
+        self._sourcing = threading.Lock()
         self.log_callback = log_callback
         self._sources = sources if sources is not None else DEFAULT_PROXY_SOURCES
         self._good_list_path = good_list_path or GOOD_LIST_PATH
@@ -165,6 +194,9 @@ class ProxyManager:
         self._user_list_raw = None
         self._refreshed = False
         self._validating = False  # guards against spawning many probe threads
+        # Public proxies are run by strangers; they are ruled out while the user's
+        # sign-in cookies are being sent (see config.proxy_with_cookies).
+        self._public_allowed = True
 
         if config is not None:
             self.configure(config)
@@ -185,29 +217,28 @@ class ProxyManager:
             except (TypeError, ValueError):
                 self.active_seconds = 600
 
+            signed_in = bool(config.get('cookies_file'))
+            allowed = not signed_in or str(config.get('proxy_with_cookies', 'false')).lower() == 'true'
             user_list = config.get('proxy_list', '') or ''
-            if user_list != self._user_list_raw:
+            if user_list != self._user_list_raw or allowed != self._public_allowed:
                 self._user_list_raw = user_list
-                proxies = self._parse_user_list(user_list)
-                if proxies:
-                    self._set_pool(proxies)
-                    self._refreshed = True  # explicit list overrides remote fetch
+                self._public_allowed = allowed
+                proxies = split_proxies(user_list)[0]
+                # An explicit list replaces the public pool; an emptied one lets it refill.
+                self._set_pool(proxies)
+                self._refreshed = bool(proxies)
+                if self.current and self.current not in proxies:
+                    self._deactivate_locked('proxy list changed')
 
             if self.mode == 'off':
                 self._deactivate_locked('mode set to off')
+            elif self.mode == 'always':
+                self._deactivate_at = 0.0  # never expires
 
         # Pre-warm the candidate pool in the background so 'always' mode has a
         # proxy ready immediately and 'auto' mode can engage without a stall.
         if self.mode in ('auto', 'always'):
             self.ensure_pool_async()
-
-    def _parse_user_list(self, raw):
-        out = []
-        for token in str(raw).replace(',', '\n').splitlines():
-            url = normalize_proxy(token)
-            if url:
-                out.append(url)
-        return out
 
     def _set_pool(self, urls, add_missing_favorites=False):
         """Rebuild the pool. Favourites are marked good + flagged so rotation
@@ -243,12 +274,17 @@ class ProxyManager:
     # ---- pool sourcing -------------------------------------------------
     def ensure_pool(self):
         """Populate the pool lazily on first real use."""
-        with self._lock:
-            if self._pool:
-                return
-        self.refresh_pool()
+        with self._sourcing:  # a second caller waits for the first one's result
+            with self._lock:
+                if self._pool:
+                    return
+            self._refill()
 
     def refresh_pool(self, test=False, test_sample=60):
+        with self._sourcing:
+            return self._refill(test, test_sample)
+
+    def _refill(self, test=False, test_sample=60):
         """(Re)build the candidate pool from remote sources, with seed fallback.
 
         Saved favourites are always merged in and, when ``test`` is set, are
@@ -256,7 +292,7 @@ class ProxyManager:
         """
         # If the user supplied an explicit list, that is authoritative.
         with self._lock:
-            user_proxies = self._parse_user_list(self._user_list_raw or '')
+            user_proxies = split_proxies(self._user_list_raw)[0]
         if user_proxies:
             with self._lock:
                 self._set_pool(user_proxies)
@@ -264,9 +300,17 @@ class ProxyManager:
                 self.health_check(sample=test_sample)
             return len(user_proxies)
 
+        if not self._public_allowed:
+            with self._lock:
+                self._set_pool([])
+            self._log('info', 'Public proxies are not used while cookies are applied '
+                              '(add your own proxies, or allow it in the PROXY panel).')
+            return 0
+
         fetched = []
-        for scheme, url in self._sources:
-            fetched.extend(self._fetch_source(scheme, url))
+        with ThreadPoolExecutor(max_workers=max(len(self._sources), 1)) as pool:
+            for found in pool.map(lambda source: self._fetch_source(*source), self._sources):
+                fetched.extend(found)
 
         if not fetched and not self._favorites:
             self._log('warning', 'Could not fetch remote proxy lists; using static seed pool.')
@@ -424,8 +468,8 @@ class ProxyManager:
 
     def _mark_favorite_locked(self, url, successes=1):
         """Add/refresh a favourite. Caller holds the lock."""
-        if not url:
-            return
+        if not url or split_proxies(self._user_list_raw)[0]:
+            return  # the user's own proxies stay in their list, not in ours
         rec = self._favorites.get(url)
         if rec:
             rec['successes'] = rec.get('successes', 0) + successes
@@ -471,7 +515,7 @@ class ProxyManager:
             items = sorted(self._favorites.items(),
                            key=lambda kv: (kv[1].get('successes', 0), kv[1].get('last_ok', 0)),
                            reverse=True)
-            return [{'url': u, 'successes': r.get('successes', 1), 'last_ok': r.get('last_ok', 0)}
+            return [{'url': mask_proxy(u), 'successes': r.get('successes', 1), 'last_ok': r.get('last_ok', 0)}
                     for u, r in items[:limit]]
 
     # ---- rotation / selection -----------------------------------------
@@ -521,11 +565,14 @@ class ProxyManager:
             return None
         self.ensure_pool()
         with self._lock:
+            if not self._pool:
+                return None
+        with self._lock:
             if failed_proxy:
                 self._penalise_locked(failed_proxy, hard=hard)
             was_active = self.active
             self.active = True
-            self._deactivate_at = time.time() + self.active_seconds
+            self._deactivate_at = time.time() + self.active_seconds if self.mode == 'auto' else 0.0
             proxy = self._rotate_locked()
             need_validation = (proxy is not None and not self._validating
                                and not any(p['status'] == 'good' for p in self._pool))
@@ -533,8 +580,8 @@ class ProxyManager:
                 self._validating = True
         if proxy:
             verb = 'rotation' if was_active else 'system engaged'
-            self._log('warning', f'Proxy {verb} ({reason}): now using {proxy}. '
-                                 f'Auto-off in {self.active_seconds}s.')
+            expiry = f' Auto-off in {self.active_seconds}s.' if self.mode == 'auto' else ''
+            self._log('warning', f'Proxy {verb} ({reason}): now using {mask_proxy(proxy)}.{expiry}')
             # No proxy has been validated against Google yet -- kick a single
             # background check so future rotations prefer ones that actually work.
             if need_validation:
@@ -568,6 +615,8 @@ class ProxyManager:
 
     def get_proxy(self):
         """Return the proxy URL to use right now, or None for a direct connection."""
+        if self.mode == 'always':
+            self.ensure_pool()  # wait for a proxy instead of quietly going direct
         with self._lock:
             if self.mode == 'off':
                 return None
@@ -588,21 +637,6 @@ class ProxyManager:
                     return None
                 return self.current
             return None
-
-    def report_failure(self, proxy_url, hard=False):
-        """Record that a proxy failed mid-use and rotate to the next one."""
-        if not proxy_url:
-            return None
-        with self._lock:
-            self._penalise_locked(proxy_url, hard=hard)
-            if self.mode == 'off' or not self.active:
-                new_proxy = None
-            else:
-                new_proxy = self._rotate_locked()
-        self._flush_favorites()
-        if new_proxy:
-            self._log('warning', f'Proxy {proxy_url} failed; switched to {new_proxy}.')
-        return new_proxy
 
     def report_success(self, proxy_url):
         """Record that a proxy worked: mark it good and save it as a favourite."""
@@ -629,18 +663,6 @@ class ProxyManager:
         self.current = None
         self._deactivate_at = 0.0
 
-    def set_mode(self, mode):
-        mode = str(mode).lower()
-        if mode not in MODES:
-            return False
-        with self._lock:
-            self.mode = mode
-            if mode == 'off':
-                self._deactivate_locked('mode set to off')
-            elif mode == 'always':
-                self.ensure_pool_async()
-        return True
-
     def ensure_pool_async(self):
         if not self._pool:
             threading.Thread(target=self.ensure_pool, daemon=True).start()
@@ -656,7 +678,7 @@ class ProxyManager:
             return {
                 'mode': self.mode,
                 'active': self.active,
-                'current': self.current,
+                'current': mask_proxy(self.current),
                 'active_seconds': self.active_seconds,
                 'seconds_remaining': remaining,
                 'pool_size': len(self._pool),
@@ -664,11 +686,14 @@ class ProxyManager:
                 'bad': bad,
                 'favorites': len(self._favorites),
                 'refreshed': self._refreshed,
+                'own_list': bool(split_proxies(self._user_list_raw)[0]),
+                'public_allowed': self._public_allowed,
+                'busy': self._sourcing.locked() or self._validating,
             }
 
     def list_pool(self, limit=100):
         with self._lock:
-            return [dict(p) for p in self._pool[:limit]]
+            return [{**p, 'url': mask_proxy(p['url'])} for p in self._pool[:limit]]
 
     # ---- internals -----------------------------------------------------
     def _watchdog(self):

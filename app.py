@@ -1,64 +1,88 @@
+"""Media Downloader: keeps local archives of playlists, channels and videos.
+
+Run ``python app.py`` and open http://localhost:8080. Environment variables:
+  PORT               port to listen on (default 8080)
+  HOST               address to listen on (default 127.0.0.1, this computer only;
+                     0.0.0.0 makes the app reachable from your network)
+  MDL_ALLOWED_HOSTS  extra host names, comma separated, if you use a custom one
+"""
+
+import logging
 import os
+import signal
 import sys
-import json
+
 from flask import Flask, send_from_directory
 
-sys.path.insert(0, os.path.dirname(__file__))
-
-from models import db
-from core.download_manager import DownloadManager
-from core.scheduler import DownloadScheduler
-from api.routes import api_bp, init_routes
-from api.sse import LogBroadcaster
 import config
+from api.routes import create_api
+from api.sse import LogBroadcaster, StatePublisher
+from core.download_manager import DownloadManager
+from core.output_parser import strip_ansi
+from core.scheduler import DownloadScheduler
+from models import db
+
+STATIC_DIR = os.path.join(config.BASE_DIR, 'static')
 
 
-def create_app():
-    app = Flask(__name__, static_folder=None)
-    app.config['JSONIFY_PRETTYPRINT_REGULAR'] = False
-
+def create_app(start=True):
+    """Build the web app; ``start=False`` leaves the queue and engine idle (tests)."""
     db.init_db()
-
     broadcaster = LogBroadcaster()
+    for row in reversed(db.get_recent_logs(300)):
+        broadcaster.log(row['download_id'], row['level'], strip_ansi(row['message']),
+                        timestamp=row['created_at'])
 
-    def log_callback(download_id, level, message):
-        broadcaster.log(download_id, level, message)
+    def log(download_id, level, message, key=None, channel='queue'):
+        broadcaster.log(download_id, level, message, key=key, channel=channel)
+        if key is None and (channel == 'engine' or level in ('warning', 'error')):
+            _print(message)
 
-    cfg = config.load_config()
-    manager = DownloadManager(db, cfg, log_callback=log_callback)
+    manager = DownloadManager(db, config.load_config(), log_callback=log)
+    api = create_api(manager, db, broadcaster)
+    publisher = StatePublisher(broadcaster, db, manager, api.get_state)
+    manager.on_change = publisher.mark_dirty
 
-    init_routes(manager, db, broadcaster, config)
+    app = Flask(__name__, static_folder=STATIC_DIR, static_url_path='')
+    # Always revalidate, so an updated UI shows up without a forced reload.
+    app.config['SEND_FILE_MAX_AGE_DEFAULT'] = 0
+    app.register_blueprint(api, url_prefix='/api')
 
-    scheduler = DownloadScheduler(manager, db, config)
-    scheduler.start()
-
-    app.register_blueprint(api_bp, url_prefix='/api')
-
-    static_dir = os.path.join(os.path.dirname(__file__), 'static')
-
-    @app.route('/')
+    @app.get('/')
     def index():
-        return send_from_directory(static_dir, 'index.html')
+        return send_from_directory(STATIC_DIR, 'index.html')
 
-    @app.route('/css/<path:filename>')
-    def serve_css(filename):
-        return send_from_directory(os.path.join(static_dir, 'css'), filename)
-
-    @app.route('/js/<path:filename>')
-    def serve_js(filename):
-        return send_from_directory(os.path.join(static_dir, 'js'), filename)
-
-    manager.start_dispatcher()
-
-    app._download_manager = manager
-    app._scheduler = scheduler
-
+    app.manager = manager
+    if start:
+        publisher.start()
+        manager.start()
+        DownloadScheduler(manager).start()
     return app
 
 
-if __name__ == '__main__':
+def _print(message):
+    try:
+        print(message, flush=True)
+    except UnicodeEncodeError:  # consoles limited to a legacy code page
+        print(message.encode('ascii', 'replace').decode(), flush=True)
+
+
+def main():
     app = create_app()
-    print("Starting YT-DLP Downloader v2...")
+    host = os.environ.get('HOST', '127.0.0.1')
     port = int(os.environ.get('PORT', 8080))
-    print(f"Open http://localhost:{port} in your browser")
-    app.run(host='0.0.0.0', port=port, debug=False, threaded=True)
+    logging.getLogger('werkzeug').setLevel(logging.WARNING)
+    print(f'{config.APP_NAME} {config.APP_VERSION} is running. Open http://localhost:{port} in your browser.\n'
+          f'Press Ctrl+C to stop.', flush=True)
+    # Turn a polite kill into a normal exit, so downloads are stopped cleanly too.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    try:
+        app.run(host=host, port=port, debug=False, threaded=True)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        app.manager.shutdown()
+
+
+if __name__ == '__main__':
+    main()
