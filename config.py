@@ -9,7 +9,7 @@ from core.ytdlp_args import ArgumentError, check_args, has_option, normalize_arg
 from models import db
 
 APP_NAME = 'Media Downloader'
-APP_VERSION = '3.0.0'
+APP_VERSION = '3.0.1'
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 DEFAULT_ARGS = (

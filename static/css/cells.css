@@ -125,7 +125,7 @@ a.cell-url:hover { color: var(--teal); text-decoration: underline; }
 .cell[data-mode="cool"] .now { color: #ffc470; background: #150b01; box-shadow: inset 0 0 0 1px #5e380a; }
 .cell[data-mode="cool"] .now-fill { background: linear-gradient(90deg, rgba(107, 50, 4, .55), rgba(207, 122, 20, .5)); }
 .cell[data-mode="cool"] .now-edge::before { background: linear-gradient(90deg, transparent, rgba(255, 190, 80, .55)); border-right-color: #fff0c4; }
-.cell[data-mode="cool"] .now-tag { background: #a5620e; color: #fff0c4; }
+.cell[data-mode="cool"] .now-tag, .now-tag[data-tone="warn"] { background: #a5620e; color: #fff0c4; }
 .cell[data-mode="cool"] .now-num { color: var(--amber-hot); }
 .cell[data-mode="cool"] .tab-text { color: #ffc470; -webkit-text-stroke-color: #ffc470; }
 .cell[data-mode="sleep"] .now { color: #bfe9ff; background: #020a12; box-shadow: inset 0 0 0 1px #123a55; }

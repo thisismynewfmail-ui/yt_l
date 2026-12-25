@@ -12,7 +12,8 @@ import os
 import signal
 import sys
 
-from flask import Flask, send_from_directory
+from flask import Flask, abort, send_file
+from werkzeug.utils import safe_join
 
 import config
 from api.routes import create_api
@@ -23,6 +24,12 @@ from core.scheduler import DownloadScheduler
 from models import db
 
 STATIC_DIR = os.path.join(config.BASE_DIR, 'static')
+# Stated here because Python would ask the Windows registry, where other programs
+# often leave ".js" as plain text, and browsers refuse to run scripts sent as that.
+FILE_TYPES = {
+    '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript',
+    '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.txt': 'text/plain',
+}
 
 
 def create_app(start=True):
@@ -43,14 +50,24 @@ def create_app(start=True):
     publisher = StatePublisher(broadcaster, db, manager, api.get_state)
     manager.on_change = publisher.mark_dirty
 
-    app = Flask(__name__, static_folder=STATIC_DIR, static_url_path='')
-    # Always revalidate, so an updated UI shows up without a forced reload.
-    app.config['SEND_FILE_MAX_AGE_DEFAULT'] = 0
+    app = Flask(__name__, static_folder=None)
     app.register_blueprint(api, url_prefix='/api')
 
     @app.get('/')
-    def index():
-        return send_from_directory(STATIC_DIR, 'index.html')
+    @app.get('/<path:name>')
+    def interface(name='index.html'):
+        """The page and everything it loads.
+
+        Browsers ask every time whether their copy is still current, so an update shows
+        up without a forced reload. The file's type is part of that question: a copy
+        that was once sent with the wrong type must not be used again.
+        """
+        path = safe_join(STATIC_DIR, name)
+        kind = FILE_TYPES.get(os.path.splitext(name)[1].lower())
+        if not path or not kind or not os.path.isfile(path):
+            abort(404)
+        info = os.stat(path)
+        return send_file(path, mimetype=kind, etag=f'{info.st_mtime_ns:x}-{info.st_size:x}-{kind}', max_age=0)
 
     app.manager = manager
     if start:

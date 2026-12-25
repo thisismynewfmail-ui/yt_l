@@ -124,6 +124,26 @@ class CommandTest(QueueCase):
 
 
 class TroubleTest(QueueCase):
+    def test_a_list_whose_videos_are_all_gone_is_not_a_failure(self):
+        gone = 'Video unavailable. It was removed following a copyright removal request by Someone'
+        self.site(self.LIST, title='A list', videos=[{'id': i, 'title': i, 'error': gone} for i in 'abc'])
+        result = self.run_list()
+        self.assertEqual([result[k] for k in ('status', 'total', 'done', 'unavailable', 'failed')], ['completed', 3, 0, 3, 0])
+        self.assertEqual(result['error'], f'[Site] c: {gone}')
+        # Once one is back, the reason disappears again.
+        self.site(self.LIST, title='A list', videos=['a First', {'id': 'b', 'title': 'b', 'error': gone}])
+        self.manager.recheck(result['id'])
+        result = self.settle(result['id'])
+        self.assertEqual([result[k] for k in ('status', 'done', 'unavailable', 'error')], ['completed', 1, 1, None])
+
+    def test_the_reported_error_is_the_one_that_matters(self):
+        self.site(self.LIST, title='A list', videos=[
+            {'id': 'a', 'title': 'a', 'error': 'Requested format is not available. Use --list-formats'},
+            {'id': 'b', 'title': 'b', 'error': 'Video unavailable. This video is private'}])
+        result = self.run_list()
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('Requested format is not available', result['error'])
+
     def test_broken_videos_do_not_stop_the_others(self):
         self.site(self.LIST, title='A list', videos=[
             {'id': 'a', 'title': 'First', 'error': 'Video unavailable. This video is private'},

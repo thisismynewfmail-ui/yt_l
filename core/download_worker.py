@@ -196,8 +196,9 @@ class DownloadWorker(threading.Thread):
         self.db.refresh_counts(self.download_id)
         if self._failure:
             raise self._failure
-        # 101 = stopped by the user's own --max-downloads or --break-on-existing.
-        if code not in (0, 101) and not _have(self._entry()):
+        # 101 = stopped by the user's own --max-downloads or --break-on-existing. Videos
+        # that are gone don't make the list a failure either, even if that is all of them.
+        if code not in (0, 101) and not _have(self._entry()) and self._pending():
             message = self._last_error or f'yt-dlp stopped with exit code {code}'
             raise RunFailed(clean_message(message), list_failure_kind(message))
 
@@ -318,7 +319,8 @@ class DownloadWorker(threading.Thread):
     def _on_error(self, data):
         """One video failed, or the whole run did."""
         message, kind = clean_message(data['message']), classify(data['message'])
-        self._last_error = data['message']
+        if kind != 'unavailable':
+            self._last_error = data['message']
         self._log('error', message)
         if kind in BLOCKING:
             self._failure = RunFailed(message, kind)
@@ -356,7 +358,11 @@ class DownloadWorker(threading.Thread):
     # ---- outcomes -----------------------------------------------------------------------
     def _finish(self):
         entry = self._entry()
-        self._set_status('completed', error_message=None, last_run_at=self.db.now_iso(),
+        reason = None
+        if entry['unavailable_videos'] and entry['unavailable_videos'] == entry['total_videos']:
+            # Nothing can be downloaded; the last video's reason usually stands for all.
+            reason = next((v['error'] for v in reversed(self.db.get_videos(self.download_id)) if v['error']), None)
+        self._set_status('completed', error_message=reason, last_run_at=self.db.now_iso(),
                          retry_count=0, proxy_rotations=0, retry_at=None)
         summary = f'{self._saved} new, {_have(entry) - self._saved} already had'
         if entry['failed_videos']:
